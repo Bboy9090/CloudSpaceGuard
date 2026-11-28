@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "app": "Cloud Space Guard",
+  "slug": "cloud-space-guard",
+  "os": "windows",
+  "html_bytes": 60681,
+  "icon_bundled": true,
+  "splash_bundled": true,
+  "health": {
+    "app": "Cloud Space Guard",
+    "ok": true,
+    "real_agent": true
+  },
+  "verified_at": "2026-11-28T21:03:22.453467+00:00"
+}
