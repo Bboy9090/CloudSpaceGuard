@@ -61,7 +61,7 @@ def verify(root):
         "<title>CloudSpaceGuard</title>"
       ],
       "web/index.html": [
-        "<title>CloudSpaceGuard — Cross-Platform Multi-Cloud Offload &amp; Space Saver</title>"
+        "<title>CloudSpaceGuard — Verified Local Vault Copy &amp; Cache Audit</title>"
       ],
       "store_packaging/windows/AppxManifest.xml": [
         "<DisplayName>CloudSpaceGuard</DisplayName>",
