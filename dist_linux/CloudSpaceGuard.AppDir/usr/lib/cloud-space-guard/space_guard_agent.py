@@ -655,6 +655,20 @@ def _verify_directory_archive(archive: Path, expected: Dict[str, Optional[str]])
         raise ValueError("Archive does not match the complete source snapshot.")
 
 
+def _exclusive_copy(source_path: Path, destination: Path, metadata_from: Optional[Path] = None) -> None:
+    """Copy bytes into a brand-new file, then apply the source's mode and times.
+
+    The destination is created with O_EXCL at 0600 so it never replaces an
+    existing path and is never more readable than the owner while being written;
+    permissions and timestamps are copied only after the bytes are in place.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(destination, flags, 0o600)
+    with source_path.open("rb") as source, os.fdopen(fd, "wb") as target:
+        shutil.copyfileobj(source, target)
+    shutil.copystat(metadata_from or source_path, destination)
+
+
 def verify_and_offload_file(
     file_path_str: str,
     provider_id: str = "gdrive",
@@ -706,8 +720,7 @@ def verify_and_offload_file(
             digest = compute_sha256(dest)
         else:
             digest = compute_sha256(src)
-            with src.open("rb") as source, dest.open("xb") as target:
-                shutil.copyfileobj(source, target)
+            _exclusive_copy(src, dest)
             if compute_sha256(dest) != digest or compute_sha256(src) != digest:
                 raise ValueError("Source or copied file changed during verification.")
         payload = {"schema": "cloud-space-guard.stub/v1", "is_directory_archive": src.is_dir(),
@@ -839,8 +852,7 @@ def restore_from_stub(stub_path_str: str) -> Dict[str, Any]:
             # on failure, as another process may have created or replaced it.
             with tempfile.TemporaryDirectory(prefix="csg-file-restore-", dir=orig_file.parent) as staging:
                 staged = Path(staging) / "content"
-                with cloud_file.open("rb") as source, staged.open("xb") as destination:
-                    shutil.copyfileobj(source, destination)
+                _exclusive_copy(cloud_file, staged)
                 restored_sha = compute_sha256(staged)
                 if restored_sha != meta.get("sha256"):
                     return {"ok": False, "error": "Staged restore failed SHA-256 verification."}

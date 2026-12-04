@@ -101,6 +101,47 @@ class OffloadRestoreRoundTrip(LaneSafetyBase):
         self.assertEqual(tree_snapshot(proj), before, "restored tree must match the original, including former exclusions")
 
 
+@unittest.skipIf(os.name != "posix", "POSIX permission bits")
+class MetadataPreserved(LaneSafetyBase):
+    def test_mode_and_mtime_survive_vault_copy_and_restore(self):
+        import stat
+        src = self.root / "work" / "tool.sh"
+        src.parent.mkdir(parents=True)
+        src.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        os.chmod(src, 0o700)
+        os.utime(src, (1_000_000_000, 1_000_000_000))
+
+        res = guard.verify_and_offload_file(str(src), "fixture")
+        self.assertTrue(res["ok"], res)
+        vault_copy = Path(res["entry"]["cloud_destination"])
+        self.assertEqual(stat.S_IMODE(vault_copy.stat().st_mode), 0o700)
+        self.assertEqual(int(vault_copy.stat().st_mtime), 1_000_000_000)
+
+        src.unlink()
+        self.assertTrue(guard.restore_from_stub(f"{src}.cloudstub")["ok"])
+        self.assertEqual(stat.S_IMODE(src.stat().st_mode), 0o700, "executable bit must survive the round trip")
+        self.assertEqual(int(src.stat().st_mtime), 1_000_000_000)
+
+    def test_private_file_is_never_world_readable_in_vault(self):
+        import stat
+        src = self.root / "work" / "id_key"
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"secret")
+        os.chmod(src, 0o600)
+        seen_modes = []
+        real_copystat = shutil.copystat
+
+        def spy_copystat(a, b, *args, **kw):
+            seen_modes.append(stat.S_IMODE(os.stat(b).st_mode))  # mode while bytes were being written
+            return real_copystat(a, b, *args, **kw)
+
+        with patch.object(guard.shutil, "copystat", spy_copystat):
+            res = guard.verify_and_offload_file(str(src), "fixture")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(seen_modes and all(m & 0o077 == 0 for m in seen_modes), seen_modes)
+        self.assertEqual(stat.S_IMODE(Path(res["entry"]["cloud_destination"]).stat().st_mode), 0o600)
+
+
 class SourceNeverDeleted(LaneSafetyBase):
     def test_offload_never_calls_delete_primitives_on_source(self):
         proj = self.make_project()
