@@ -342,7 +342,7 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
             "category": "Developer Cache",
             "safe_level": "safe",
             "clean_cmd": "npm cache clean --force",
-            "description": "Cached tarballs downloaded by npm. 100% safe to delete; packages redownload on demand.",
+            "description": "Cached tarballs downloaded by npm. Regenerable downloads may require network access; review before cleaning.",
         },
         {
             "id": "google_cache",
@@ -903,11 +903,14 @@ def clean_safe_cache(cache_id: str) -> Dict[str, Any]:
     free_before = shutil.disk_usage(volume_probe).free
     errors: List[str] = []
     try:
+        if not path.is_dir():
+            return {"ok": False, "error": "Cache root is not an available directory."}
+        initial_children = list(path.iterdir())
         if path.is_dir():
             def _on_rm_error(func: Any, failed_path: str, exc_info: Any) -> None:
                 errors.append(f"{failed_path}: {exc_info[1]}")
 
-            for child in list(path.iterdir()):
+            for child in initial_children:
                 if child.is_dir() and not child.is_symlink():
                     shutil.rmtree(child, onerror=_on_rm_error)
                 else:
@@ -915,6 +918,8 @@ def clean_safe_cache(cache_id: str) -> Dict[str, Any]:
                         child.unlink()
                     except OSError as exc:
                         errors.append(f"{child}: {exc}")
+        remaining_children = list(path.iterdir())
+        removed_entries = sum(not os.path.lexists(child) for child in initial_children)
         after_bytes = _measure(path)
         disk_free_delta_bytes = shutil.disk_usage(volume_probe).free - free_before
         # Invalidate in-memory cache so subsequent reads see freshly freed disk
@@ -922,32 +927,42 @@ def clean_safe_cache(cache_id: str) -> Dict[str, Any]:
         _CACHE_TIMESTAMP = 0.0
         _CACHED_CACHES = []
         freed_bytes = max(0, before_bytes - after_bytes)
-        if errors and freed_bytes == 0:
+        if (errors or remaining_children) and freed_bytes == 0 and removed_entries == 0:
             return {
                 "ok": False,
-                "error": f"Failed to clean cache: {errors[0]}",
+                "error": f"Failed to clean cache: {errors[0]}" if errors else "Cache entries remain; no removal verified.",
                 "errors": errors,
                 "after_bytes": after_bytes,
             }
+        status = "partial" if errors or remaining_children else ("completed" if removed_entries else "no_change")
         entry = {
             "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
             "action": "cache_cleaned",
+            "cleanup_status": status,
+            "removed_top_level_entries": removed_entries,
+            "remaining_top_level_entries": len(remaining_children),
+            "disk_free_delta_bytes": disk_free_delta_bytes,
+            "measurement": "Observed cache tree size reduction; not proof of physical disk space reclaimed.",
             "file_name": target["name"],
             "original_path": str(path),
             "cloud_destination": "Local Safe Cache Purge",
             "size_bytes": freed_bytes,
             "sha256": "CACHE-PURGE",
-            "verified": len(errors) == 0,
+            "verified": status == "completed",
         }
         append_ledger(entry)
         return {
             "ok": True,
+            "cleanup_status": status,
+            "removed_top_level_entries": removed_entries,
+            "remaining_top_level_entries": len(remaining_children),
+            "cache_tree_delta_bytes": before_bytes - after_bytes,
             "freed_bytes": freed_bytes,
             "freed_mb": round(freed_bytes / (1024 ** 2), 1),
             "before_bytes": before_bytes,
             "after_bytes": after_bytes,
             "disk_free_delta_bytes": disk_free_delta_bytes,
-            "measurement": "freed_bytes = cache tree size before minus after; disk_free_delta_bytes is volume-wide and includes unrelated activity",
+            "measurement": "Observed cache tree size reduction (legacy freed_bytes); volume-wide disk delta includes unrelated activity and is not attributed to this cleanup.",
             "partial_errors": errors,
             "entry": entry,
         }

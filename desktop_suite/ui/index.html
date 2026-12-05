@@ -185,13 +185,17 @@ async function loadOsParity(containerId){
       const d = await (await fetch('/api/scan')).json();
       document.getElementById('cache-rows').innerHTML = (d.caches||[]).map(c=>`
         <tr><td><b>${c.name}</b></td><td>${c.path||''}</td><td>${c.size_mb} MB</td><td><span class="badge ok">${c.safe_level||'safe'}</span></td>
-        <td><button class="btn alt" onclick="cleanCache('${c.id}')">Clean</button></td></tr>`).join('') || '<tr><td colspan="5">No large caches found.</td></tr>';
+        <td>${c.safe_level === "safe" ? `<button class="btn alt" onclick="cleanCache(\'${c.id}\')">Clean</button>` : "Manual review required"}</td></tr>`).join('') || '<tr><td colspan="5">No large caches found.</td></tr>';
       document.getElementById('cand-rows').innerHTML = (d.candidates||[]).map(x=>`
         <tr><td><b>${x.name}</b></td><td>${x.size_mb} MB</td><td>${x.path}</td></tr>`).join('') || '<tr><td colspan="3">No >50MB candidates found in quick scan.</td></tr>';
     }
     async function cleanCache(id){
-      const r = await (await fetch('/api/clean',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})).json();
-      alert(r.ok ? 'Cleaned! Freed ' + (r.freed_mb||0) + ' MB' : ('Error: ' + r.error));
+      if (!window.confirm('Clean this cache? Close applications using it first; downloads may need to be regenerated.')) return;
+      try {
+        const r = await (await fetch('/api/clean-cache',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cache_id:id})})).json();
+        if (!r.ok) alert('Cleanup failed: ' + r.error);
+        else alert((r.cleanup_status === 'completed' ? 'Cleanup completed' : r.cleanup_status === 'no_change' ? 'No entries removed' : 'Cleanup incomplete') + ': ' + (r.removed_top_level_entries ?? 'unknown') + ' top-level entries removed. Cache size reduction: ' + (r.freed_mb ?? 'unknown') + ' MiB (not confirmed disk savings).\n' + (r.partial_errors || []).join('\n'));
+      } catch (error) { alert('Cleanup request failed: ' + error.message); }
       loadStatus(); runScan();
     }
     async function verifyFile(){

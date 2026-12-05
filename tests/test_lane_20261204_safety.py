@@ -367,8 +367,36 @@ class TruthfulSpaceNumbers(LaneSafetyBase):
         self.assertLess(res["freed_bytes"], 10 ** 12, "stale scan estimate must never be reported")
         self.assertGreater(res["after_bytes"], 0)
         self.assertTrue(res["partial_errors"])
+        self.assertEqual(res["cleanup_status"], "partial")
+        self.assertEqual(res["removed_top_level_entries"], 1)
+        self.assertEqual(res["remaining_top_level_entries"], 1)
+        self.assertEqual(res["entry"]["cleanup_status"], "partial")
         self.assertFalse(res["entry"]["verified"], "a partial clean must not be marked verified")
         self.assertIn("disk_free_delta_bytes", res)
+
+    def test_completed_cache_cleanup_records_observed_top_level_removals(self):
+        cache = self.root / "complete_cache"
+        cache.mkdir()
+        (cache / "a").write_bytes(b"a" * 8192)
+        (cache / "b").write_bytes(b"b" * 8192)
+        with patch.object(guard, "scan_system_caches", return_value=self._cache(cache)):
+            res = guard.clean_safe_cache("fixture_cache")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["cleanup_status"], "completed")
+        self.assertEqual(res["removed_top_level_entries"], 2)
+        self.assertEqual(res["remaining_top_level_entries"], 0)
+        self.assertEqual(list(cache.iterdir()), [])
+        self.assertEqual(res["entry"]["disk_free_delta_bytes"], res["disk_free_delta_bytes"])
+
+    def test_empty_cache_does_not_report_completed_removal(self):
+        cache = self.root / "empty_cache"
+        cache.mkdir()
+        with patch.object(guard, "scan_system_caches", return_value=self._cache(cache)):
+            res = guard.clean_safe_cache("fixture_cache")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["cleanup_status"], "no_change")
+        self.assertEqual(res["removed_top_level_entries"], 0)
+        self.assertFalse(res["entry"]["verified"])
 
     def test_symlinked_cache_root_is_refused_and_target_untouched(self):
         precious = self.root / "precious"

@@ -899,6 +899,9 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
     }
 
     async function cleanCacheById(cacheId) {
+      const target = state.caches.find(item => item.id === cacheId);
+      if (!target || target.safe_level !== "safe") return;
+      if (!window.confirm(`Clean the selected cache ${target.name}? Cached files may need to be downloaded again. Close applications using it first.`)) return;
       try {
         const res = await fetch(`${API_BASE}/api/clean-cache`, {
           method: 'POST',
@@ -910,7 +913,10 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
           showToast(data.error, true);
           return;
         }
-        showToast(`✓ Cleaned cache and reclaimed ${data.freed_mb} MB!`);
+        const partial = data.cleanup_status !== 'completed';
+        const summary = data.cleanup_status === 'completed' ? 'Cleanup completed' : data.cleanup_status === 'no_change' ? 'No entries removed' : 'Cleanup incomplete';
+        showToast(`${summary}: ${data.removed_top_level_entries ?? 'unknown'} top-level entries removed; cache size reduction ${data.freed_mb ?? 'unknown'} MiB (not confirmed disk savings).`, partial);
+        if (data.partial_errors?.length) window.alert(data.partial_errors.join('\n'));
         await refreshLiveScan();
       } catch (e) {
         showToast(`Failed to clean cache: ${e.message}`, true);
