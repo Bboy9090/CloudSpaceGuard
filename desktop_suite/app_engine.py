@@ -191,20 +191,10 @@ def start_server(port: int, bundle_root: Path, meta: dict):
                 "targets": [{"id": c["id"], "name": c["name"], "path": c.get("path", ""), "size_mb": c.get("size_mb", 0)} for c in eligible],
                 "telemetry": agent.get_disk_telemetry(),
             })
-        cleaned, total_mb = [], 0.0
-        for c in eligible:
-            r = agent.clean_safe_cache(c["id"])
-            if r.get("ok"):
-                cleaned.append(c["name"])
-                total_mb += r.get("freed_mb", 0.0)
         return jsonify({
-            "ok": True,
-            "dry_run": False,
-            "cleaned_count": len(cleaned),
-            "cleaned_names": cleaned,
-            "freed_mb": round(total_mb, 2),
-            "telemetry": agent.get_disk_telemetry(),
-        })
+            "ok": False,
+            "error": "Bulk cache cleaning is disabled pending per-target safety qualification. Clean individual verified caches instead.",
+        }), 403
 
     @app.route("/api/storage-tree", methods=["POST"])
     def api_storage_tree():
