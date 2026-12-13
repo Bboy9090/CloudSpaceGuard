@@ -1324,11 +1324,7 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
         beginWork('Re-scanning Disk, Caches & Large Files', 'Measuring live disk usage and directory sizes...');
       }
       try {
-        const [statusRes, cacheRes, ledgerRes] = await Promise.all([
-          fetch(`${API_BASE}/api/status`),
-          fetch(`${API_BASE}/api/caches?${refreshParam}`),
-          fetch(`${API_BASE}/api/ledger`)
-        ]);
+        const statusRes = await fetch(`${API_BASE}/api/status`);
         if (statusRes.ok) {
           const statusData = await statusRes.json();
           state.telemetry = statusData.telemetry || state.telemetry;
@@ -1336,7 +1332,14 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
           if (state.telemetry.os_profile) setOsProfile(state.telemetry.os_profile);
           document.getElementById('target-slider').value = state.telemetry.target_free_gb || 74;
           document.getElementById('agent-status-badge').textContent = 'Live Local Agent Connected';
+          renderTelemetry();
+          renderProviders();
+          if (window.dismissAppSplash) window.dismissAppSplash();
         }
+        const [cacheRes, ledgerRes] = await Promise.all([
+          fetch(`${API_BASE}/api/caches?${refreshParam}`),
+          fetch(`${API_BASE}/api/ledger`)
+        ]);
         if (cacheRes && cacheRes.ok) {
           const cacheData = await cacheRes.json();
           state.caches = cacheData.caches || [];
