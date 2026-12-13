@@ -582,6 +582,17 @@
         </div>
       </div>
 
+      <div id="multi-select-bar" class="hidden rounded-xl p-3 bg-cyan-500/15 border border-cyan-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="text-cyan-200 font-semibold" id="multi-select-summary">0 item(s) highlighted (Tip: Shift+Click rows to highlight a range)</div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button onclick="runBatchOffload(false)" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">🛡️ Save All Highlighted to Vault</button>
+          <button onclick="openBatchRcloneModal('candidates')" class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold">☁️ Move Off Device (rclone)</button>
+          <button onclick="batchMoveHighlightedToTrash()" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold">📦 Move Highlighted to Trash</button>
+          <button onclick="openBatchDeleteModal('candidates')" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold">🗑️ Delete All Highlighted...</button>
+          <button onclick="toggleSelectAllFiles(false)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">Clear</button>
+        </div>
+      </div>
+
       <div class="glass rounded-2xl overflow-hidden">
         <table class="w-full text-left border-collapse">
           <thead>
@@ -739,7 +750,16 @@
             Local copy and cache cleanup log. Restore checks the receipt and refuses to overwrite an existing destination. Cloud synchronization is not verified.
           </p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button onclick="toggleSelectAllReceipts(true)" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 border border-slate-700">
+            Select All Restorable
+          </button>
+          <button onclick="toggleSelectAllReceipts(false)" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 border border-slate-700">
+            Clear
+          </button>
+          <button onclick="restoreSelectedReceipts()" class="px-3.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-xs font-bold text-white">
+            ♻️ Restore Selected / All (<span id="selected-receipt-count">0</span>)
+          </button>
           <button onclick="exportAuditReport('json')" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 border border-slate-700">
             ⬇ Export JSON Report
           </button>
@@ -748,10 +768,12 @@
           </button>
         </div>
       </div>
+
       <div class="glass rounded-2xl overflow-hidden">
         <table class="w-full text-left border-collapse">
           <thead>
             <tr class="border-b border-slate-800 text-xs uppercase text-slate-400 bg-slate-900/60">
+              <th class="p-3.5 w-10"><input type="checkbox" id="select-all-receipts" onchange="toggleSelectAllReceipts(this.checked)" class="accent-cyan-400" /></th>
               <th class="p-3.5">Time</th>
               <th class="p-3.5">File / Target</th>
               <th class="p-3.5">Cloud Destination / Action</th>
@@ -1081,6 +1103,7 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       ledger: [],
       selectedFiles: new Set(),
       selectedCaches: new Set(),
+      selectedReceipts: new Set(),
       collectorTray: new Set(),
       explorer: { path: '', parent_path: '', items: [], breakdown: [], total_bytes: 0 },
       projectTargets: [],
@@ -1430,17 +1453,32 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       renderTelemetry();
     }
 
-    function toggleFileSelection(idx) {
+    let _lastSelectedFileIdx = null;
+    function toggleFileSelection(idx, evt = null) {
       const list = getFilteredCandidates();
       const c = list[idx];
       if (!c) return;
-      if (state.selectedFiles.has(c.path)) {
-        state.selectedFiles.delete(c.path);
+      if (evt && evt.shiftKey && _lastSelectedFileIdx !== null && _lastSelectedFileIdx !== idx) {
+        const start = Math.min(_lastSelectedFileIdx, idx);
+        const end = Math.max(_lastSelectedFileIdx, idx);
+        for (let i = start; i <= end; i++) {
+          if (list[i]) state.selectedFiles.add(list[i].path);
+        }
       } else {
-        state.selectedFiles.add(c.path);
+        if (state.selectedFiles.has(c.path)) {
+          state.selectedFiles.delete(c.path);
+        } else {
+          state.selectedFiles.add(c.path);
+        }
       }
+      _lastSelectedFileIdx = idx;
       renderCandidates();
       renderTelemetry();
+    }
+
+    function onCandidateRowClick(idx, evt) {
+      if (evt && evt.target && evt.target.closest('button, input, a, label')) return;
+      toggleFileSelection(idx, evt);
     }
 
     function renderTelemetry() {
@@ -1551,6 +1589,18 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
     function renderCandidates() {
       const tbody = document.getElementById('candidates-table-body');
       const list = getFilteredCandidates();
+      const msBar = document.getElementById('multi-select-bar');
+      const msSum = document.getElementById('multi-select-summary');
+      if (msBar && msSum) {
+        if (state.selectedFiles.size > 0) {
+          let selBytes = 0;
+          (state.candidates || []).forEach(c => { if (state.selectedFiles.has(c.path)) selBytes += (c.size_bytes || 0); });
+          msSum.textContent = `${state.selectedFiles.size} item(s) highlighted (${fmtBytes(selBytes)}) — Shift+Click rows to highlight a range`;
+          msBar.classList.remove('hidden');
+        } else {
+          msBar.classList.add('hidden');
+        }
+      }
       if (!list.length) {
         tbody.innerHTML = `
           <tr>
@@ -1564,9 +1614,9 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       tbody.innerHTML = list.map((c, idx) => {
         const checked = state.selectedFiles.has(c.path);
         return `
-          <tr class="hover:bg-slate-900/40 transition">
+          <tr onclick="onCandidateRowClick(${idx}, event)" class="cursor-pointer transition ${checked ? 'bg-cyan-500/15 border-l-4 border-l-cyan-400' : 'hover:bg-slate-900/40'}">
             <td class="p-3.5">
-              <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleFileSelection(${idx})" class="accent-cyan-400" />
+              <input type="checkbox" ${checked ? 'checked' : ''} onclick="event.stopPropagation(); toggleFileSelection(${idx}, event)" class="accent-cyan-400" />
             </td>
             <td class="p-3.5">
               <div class="font-semibold text-white">${escHtml(c.name)}</div>
@@ -1689,12 +1739,100 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       }).join('');
     }
 
+    function toggleSelectAllReceipts(checked) {
+      state.selectedReceipts.clear();
+      if (checked) {
+        (state.ledger || []).forEach(e => {
+          if (e.stub_path) state.selectedReceipts.add(e.stub_path);
+        });
+      }
+      renderLedger();
+    }
+
+    function toggleReceiptSelection(stubPath, checked) {
+      if (!stubPath) return;
+      if (checked) state.selectedReceipts.add(stubPath);
+      else state.selectedReceipts.delete(stubPath);
+      renderLedger();
+    }
+
+    async function restoreSelectedReceipts() {
+      let stubs = Array.from(state.selectedReceipts);
+      if (!stubs.length) {
+        stubs = (state.ledger || []).filter(e => e.stub_path).map(e => e.stub_path);
+      }
+      if (!stubs.length) {
+        showToast('No restorable .cloudstub receipts in ledger.', true);
+        return;
+      }
+      beginWork('Batch Restoring Vault Receipts', `Restoring ${stubs.length} receipt(s) with SHA-256 verification...`);
+      let okCount = 0;
+      const errors = [];
+      try {
+        for (const sp of stubs) {
+          const res = await fetch(`${API_BASE}/api/restore`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ stub_path: sp })
+          });
+          const data = await res.json();
+          if (data.ok) {
+            okCount += 1;
+            state.selectedReceipts.delete(sp);
+          } else {
+            errors.push(`${sp.split('/').pop()}: ${data.error}`);
+          }
+        }
+        const msg = `Restored ${okCount}/${stubs.length} receipt(s)${errors.length ? ` (${errors.length} blocked/skipped)` : ''}`;
+        showToast(okCount > 0 ? `✓ ${msg}` : `Restore blocked: ${errors[0]}`, okCount === 0);
+        recordActivity('Batch Restore', okCount > 0, msg, { partialErrors: errors });
+        await refreshLiveScan(false);
+      } catch (e) {
+        showToast(`Batch restore error: ${e.message}`, true);
+      } finally {
+        endWork();
+      }
+    }
+
+    async function batchMoveHighlightedToTrash() {
+      const paths = Array.from(state.selectedFiles);
+      if (!paths.length) {
+        showToast('Highlight at least one file first.', true);
+        return;
+      }
+      beginWork('Moving Highlighted Items to Trash', `Moving ${paths.length} item(s) to Trash...`);
+      let moved = 0;
+      const errors = [];
+      try {
+        for (const p of paths) {
+          const res = await fetch(`${API_BASE}/api/trash-move`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: p, confirm_trash: true })
+          });
+          const data = await res.json();
+          if (data.ok) {
+            moved += 1;
+            state.selectedFiles.delete(p);
+          } else errors.push(`${p}: ${data.error}`);
+        }
+        const msg = `Moved ${moved}/${paths.length} item(s) to Trash (0 B freed until Trash is emptied)`;
+        showToast(moved > 0 ? `✓ ${msg}` : `Trash move failed: ${errors[0]}`, moved === 0);
+        recordActivity('Batch Trash', moved > 0, msg, { partialErrors: errors });
+        await refreshLiveScan(false);
+      } catch (e) {
+        showToast(`Batch Trash error: ${e.message}`, true);
+      } finally {
+        endWork();
+      }
+    }
+
     function renderLedger() {
       const tbody = document.getElementById('ledger-table-body');
+      const cntEl = document.getElementById('selected-receipt-count');
+      if (cntEl) cntEl.textContent = String(state.selectedReceipts.size);
       if (!state.ledger.length) {
         tbody.innerHTML = `
           <tr>
-            <td colspan="6" class="p-8 text-center text-slate-400 text-sm">
+            <td colspan="7" class="p-8 text-center text-slate-400 text-sm">
               No vault copies or cache cleanups recorded yet.
             </td>
           </tr>
@@ -1705,8 +1843,14 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
         const sizeStr = entry.size_bytes !== null && entry.size_bytes !== undefined
           ? fmtBytes(entry.size_bytes)
           : '—';
+        const hasStub = Boolean(entry.stub_path);
+        const checked = hasStub && state.selectedReceipts.has(entry.stub_path);
+        const safeStubAttr = hasStub ? JSON.stringify(entry.stub_path).replace(/"/g, '&quot;') : '';
         return `
-          <tr class="hover:bg-slate-900/40">
+          <tr class="${checked ? 'bg-cyan-500/15 border-l-4 border-l-cyan-400' : 'hover:bg-slate-900/40'}">
+            <td class="p-3.5">
+              ${hasStub ? `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleReceiptSelection(${safeStubAttr}, this.checked)" class="accent-cyan-400" />` : ''}
+            </td>
             <td class="p-3.5 text-xs text-slate-400 font-mono">${escHtml(entry.timestamp)}</td>
             <td class="p-3.5 font-semibold text-white">${escHtml(entry.file_name)}</td>
             <td class="p-3.5 text-xs text-slate-300 font-mono truncate max-w-xs">${escHtml(entry.cloud_destination)}</td>
