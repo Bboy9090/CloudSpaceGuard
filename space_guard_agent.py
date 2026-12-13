@@ -422,7 +422,31 @@ def discover_cloud_providers() -> List[Dict[str, Any]]:
     return providers
 
 
-def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: float = 5) -> int:
+def _is_icloud_placeholder(st: os.stat_result, name: str) -> bool:
+    """Return True for macOS iCloud dataless placeholders (.icloud or SF_DATALESS) or 0-block evicted files."""
+    if name.endswith(".icloud"):
+        return True
+    if sys.platform == "darwin":
+        sf_dataless = 0x40000000
+        if (getattr(st, "st_flags", 0) & sf_dataless) != 0:
+            return True
+        if getattr(st, "st_blocks", 1) == 0 and st.st_size > 0:
+            return True
+    return False
+
+
+_SKIP_WALK_EXTS = (".dSYM", ".xcodeproj", ".xcworkspace", ".app", ".framework", ".simruntime")
+_SKIP_WALK_DIRS = {
+    "node_modules", "target", "build", "DerivedData", "__pycache__",
+    "CloudSpaceGuard_Vault", "Pods", "Library", "venv", ".venv", "dist",
+}
+
+
+def _should_skip_dirname(dname: str) -> bool:
+    return dname.startswith(".") or dname in _SKIP_WALK_DIRS or dname.endswith(_SKIP_WALK_EXTS)
+
+
+def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: float = 1.5) -> int:
     """Estimate on-disk size. Scans pass a cap for speed; space accounting
     passes ``max_entries=None`` so the fallback walk is never truncated."""
     if not path.exists():
@@ -433,8 +457,9 @@ def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: f
         except OSError:
             return 0
     if os.name == "posix":
+        effective_timeout = 5.0 if max_entries is None else du_timeout
         try:
-            res = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=du_timeout)
+            res = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=effective_timeout)
             if res.returncode == 0 and res.stdout:
                 kb = int(res.stdout.split()[0])
                 return kb * 1024
@@ -442,7 +467,10 @@ def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: f
             pass
     total = 0
     count = 0
+    t0 = time.monotonic()
     for root, _dirs, files in os.walk(path):
+        if max_entries is not None and (time.monotonic() - t0) > du_timeout:
+            return total
         for f in files:
             count += 1
             if max_entries is not None and count > max_entries:
@@ -480,8 +508,12 @@ def discover_project_build_caches() -> List[Path]:
 
 
 _CACHE_TIMESTAMP = 0.0
+_CANDIDATES_TIMESTAMP = 0.0
+_GRANULAR_TIMESTAMP = 0.0
 _CACHED_CACHES: List[Dict[str, Any]] = []
 _CACHED_CANDIDATES: List[Dict[str, Any]] = []
+_CACHED_GRANULAR_TARGETS: List[Dict[str, Any]] = []
+_SCAN_LOCK = threading.Lock()
 
 def _is_process_running(proc_name: str) -> bool:
     if not proc_name or sys.platform == "win32":
@@ -493,11 +525,12 @@ def _is_process_running(proc_name: str) -> bool:
         return False
 
 
-def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
+def scan_system_caches(force_refresh: bool = False, time_budget_s: float = 4.5) -> List[Dict[str, Any]]:
     global _CACHE_TIMESTAMP, _CACHED_CACHES
     now = time.time()
     if not force_refresh and _CACHED_CACHES and (now - _CACHE_TIMESTAMP < 60.0):
         return _CACHED_CACHES
+    t0 = time.monotonic()
     home = Path.home()
     candidates = [
         {
@@ -610,9 +643,11 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
         "linux_xdg_cache": ("requires_detailed_review", ""),
     }
     for item in candidates:
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         p: Path = item["path"]
         if p.exists():
-            sz = dir_size_bytes(p)
+            sz = dir_size_bytes(p, max_entries=5000, du_timeout=1.0)
             if sz > 1024 * 1024:
                 rec_tier, proc_name = tier_map.get(item["id"], ("low_risk_regenerable" if item["safe_level"] == "safe" else "requires_detailed_review", ""))
                 proc_active = _is_process_running(proc_name) if proc_name else False
@@ -636,8 +671,8 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
     rust_targets = [p for p in proj_caches if p.name == "target"]
     node_mods = [p for p in proj_caches if p.name == "node_modules"]
 
-    if rust_targets:
-        total_rust = sum(dir_size_bytes(p) for p in rust_targets)
+    if rust_targets and (time.monotonic() - t0) < time_budget_s:
+        total_rust = sum(dir_size_bytes(p, max_entries=5000, du_timeout=0.8) for p in rust_targets)
         if total_rust > 10 * 1024 * 1024:
             results.append({
                 "id": "projects_rust_targets",
@@ -652,8 +687,8 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
                 "size_mb": round(total_rust / (1024 ** 2), 1),
             })
 
-    if node_mods:
-        total_nm = sum(dir_size_bytes(p) for p in node_mods)
+    if node_mods and (time.monotonic() - t0) < time_budget_s:
+        total_nm = sum(dir_size_bytes(p, max_entries=5000, du_timeout=0.8) for p in node_mods)
         if total_nm > 10 * 1024 * 1024:
             results.append({
                 "id": "projects_node_modules",
@@ -674,19 +709,19 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
     return results
 
 
-def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = False) -> List[Dict[str, Any]]:
-    global _CACHED_CANDIDATES
-    if not force_refresh and _CACHED_CANDIDATES:
+def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = False, time_budget_s: float = 4.5) -> List[Dict[str, Any]]:
+    global _CACHED_CANDIDATES, _CANDIDATES_TIMESTAMP
+    now = time.time()
+    if not force_refresh and _CACHED_CANDIDATES and (now - _CANDIDATES_TIMESTAMP < 30.0):
         return _CACHED_CANDIDATES
+    t0 = time.monotonic()
     home = Path.home()
     min_bytes = int(min_size_mb * 1024 * 1024)
     search_roots = [
         home / "Downloads",
-        home / "Documents",
         home / "Desktop",
+        home / "Documents",
         home / "Movies",
-        home / "Library" / "Mobile Documents" / "com~apple~CloudDocs",
-        home / "Library" / "CloudStorage",
     ]
 
     candidates: List[Dict[str, Any]] = []
@@ -694,14 +729,15 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
 
     # 1. Include large project worktree snapshots in ~/Projects so user can archive+offload them to Google Drive / iCloud Drive
     projects_dir = home / "Projects"
-    if projects_dir.exists():
+    if projects_dir.exists() and (time.monotonic() - t0) < 1.5:
         try:
             for proj in sorted(projects_dir.iterdir()):
+                if (time.monotonic() - t0) > 1.5:
+                    break
                 if not proj.is_dir() or proj.is_symlink() or proj.name.startswith("."):
                     continue
                 try:
-                    # Quick du measurement with strict timeout to keep UI instant
-                    res = subprocess.run(["du", "-sk", str(proj)], capture_output=True, text=True, timeout=0.8)
+                    res = subprocess.run(["du", "-sk", str(proj)], capture_output=True, text=True, timeout=0.6)
                     if res.returncode == 0 and res.stdout:
                         sz = int(res.stdout.split()[0]) * 1024
                     else:
@@ -730,26 +766,25 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
         except OSError:
             pass
 
-    # 2. Scan individual large files in user folders
+    # 2. Scan individual large files in user folders with per-root time budgets
+    per_root_budget = max(0.8, (time_budget_s - (time.monotonic() - t0)) / max(1, len(search_roots)))
     for root in search_roots:
         if not root.exists():
             continue
+        root_deadline = time.monotonic() + per_root_budget
         try:
             for dirpath, dirnames, filenames in os.walk(root):
-                # Prune build artifacts, index stores, and version control directories
-                dirnames[:] = [
-                    d for d in dirnames
-                    if not d.startswith(".") and d not in {
-                        "node_modules", "target", "build", "DerivedData", "__pycache__",
-                        "CloudSpaceGuard_Vault", "Pods", "Library", "venv", ".venv", "dist"
-                    }
-                ]
-                # Enforce max depth of 4 to keep search instantaneous
+                if time.monotonic() > root_deadline:
+                    dirnames.clear()
+                    break
+                dirnames[:] = [d for d in dirnames if not _should_skip_dirname(d)]
                 rel_depth = len(Path(dirpath).relative_to(root).parts)
                 if rel_depth >= 4:
                     dirnames.clear()
                 for fname in filenames:
-                    if fname.endswith(".cloudstub") or fname.startswith(".DS_Store"):
+                    if time.monotonic() > root_deadline:
+                        break
+                    if fname.endswith((".cloudstub", ".icloud")) or fname.startswith(".DS_Store"):
                         continue
                     fpath = Path(dirpath) / fname
                     if str(fpath) in seen_paths or fpath.is_symlink():
@@ -757,6 +792,8 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
                     try:
                         st = fpath.stat()
                     except OSError:
+                        continue
+                    if _is_icloud_placeholder(st, fname):
                         continue
                     if st.st_size >= min_bytes:
                         seen_paths.add(str(fpath))
@@ -789,8 +826,9 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
             continue
 
     candidates.sort(key=lambda x: x["size_bytes"], reverse=True)
-    _CACHED_CANDIDATES = candidates
-    return candidates
+    _CACHED_CANDIDATES = candidates[:50]
+    _CANDIDATES_TIMESTAMP = time.time()
+    return _CACHED_CANDIDATES
 
 
 def compute_sha256(file_path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
@@ -1405,13 +1443,20 @@ def scan_storage_tree(path_str: Optional[str] = None, limit: int = 40) -> Dict[s
     return explore_directory(path_str=path_str, limit=limit)
 
 
-def list_granular_clean_targets() -> List[Dict[str, Any]]:
+def list_granular_clean_targets(force_refresh: bool = False, time_budget_s: float = 4.0) -> List[Dict[str, Any]]:
+    global _CACHED_GRANULAR_TARGETS, _GRANULAR_TIMESTAMP
+    now = time.time()
+    if not force_refresh and _CACHED_GRANULAR_TARGETS and (now - _GRANULAR_TIMESTAMP < 30.0):
+        return _CACHED_GRANULAR_TARGETS
+    t0 = time.monotonic()
     home = Path.home()
     targets: List[Dict[str, Any]] = []
     for sub in discover_project_build_caches():
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         if sub.is_symlink() or not sub.is_dir():
             continue
-        sz = dir_size_bytes(sub)
+        sz = dir_size_bytes(sub, max_entries=5000, du_timeout=1.0)
         if sz <= 0:
             continue
         kind = "Rust target/" if sub.name == "target" else "Node node_modules/"
@@ -1428,12 +1473,16 @@ def list_granular_clean_targets() -> List[Dict[str, Any]]:
         (home / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport", "Xcode iOS DeviceSupport"),
     ]
     for base, kind_label in xcode_dirs:
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         if not base.exists() or not base.is_dir():
             continue
         for child in base.iterdir():
+            if (time.monotonic() - t0) > time_budget_s:
+                break
             if child.is_symlink() or not child.is_dir():
                 continue
-            sz = dir_size_bytes(child, max_entries=10000)
+            sz = dir_size_bytes(child, max_entries=5000, du_timeout=1.0)
             if sz <= 0:
                 continue
             targets.append({
@@ -1445,6 +1494,8 @@ def list_granular_clean_targets() -> List[Dict[str, Any]]:
                 "modified": datetime.datetime.fromtimestamp(child.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
             })
     targets.sort(key=lambda x: x["size_bytes"], reverse=True)
+    _CACHED_GRANULAR_TARGETS = targets
+    _GRANULAR_TIMESTAMP = time.time()
     return targets
 
 
@@ -1509,8 +1560,22 @@ def clean_granular_target(target_path_str: str) -> Dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, max_files: int = 3000) -> Dict[str, Any]:
-    """Read-only 2-phase exact SHA-256 duplicate finder (hardlink-aware: ignores shared inodes)."""
+def _quick_head_tail_sig(path: Path, size: int) -> bytes:
+    """Fast 128 KB head+tail fingerprint to avoid full multi-GB hashing when size collisions don't match."""
+    chunk = 65536
+    with open(path, "rb") as fh:
+        head = fh.read(chunk)
+        if size <= chunk:
+            return head
+        fh.seek(max(0, size - chunk))
+        tail = fh.read(chunk)
+        return head + b"|" + tail
+
+
+def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, max_files: int = 3000, time_budget_s: float = 4.5) -> Dict[str, Any]:
+    """Read-only 2-phase exact SHA-256 duplicate finder (hardlink-aware & time-budgeted)."""
+    t0 = time.monotonic()
+    overall_deadline = t0 + time_budget_s
     home = Path.home().resolve()
     roots = [Path(root_str).expanduser().resolve()] if root_str else [
         home / "Downloads", home / "Desktop", home / "Documents", home / "Movies", home / "Pictures"
@@ -1521,13 +1586,30 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
     seen_inodes = set()
     scanned = 0
     hardlinks_skipped = 0
+    skipped_roots: List[str] = []
+    truncated = False
+    per_root_budget = max(0.5, (time_budget_s * 0.55) / max(1, len(roots)))
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
+        root_deadline = time.monotonic() + per_root_budget
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in {"node_modules", "target", ".git", "CloudSpaceGuard_Vault"}]
+            if time.monotonic() > root_deadline or scanned >= max_files:
+                truncated = True
+                if time.monotonic() > root_deadline:
+                    skipped_roots.append(str(root))
+                dirnames.clear()
+                break
+            dirnames[:] = [d for d in dirnames if not _should_skip_dirname(d)]
+            rel_depth = len(Path(dirpath).relative_to(root).parts)
+            if rel_depth >= 5:
+                dirnames.clear()
             for fname in filenames:
-                if fname.endswith(".cloudstub"):
+                if time.monotonic() > root_deadline:
+                    truncated = True
+                    skipped_roots.append(str(root))
+                    break
+                if fname.endswith((".cloudstub", ".icloud")):
                     continue
                 fp = Path(dirpath) / fname
                 if fp.is_symlink():
@@ -1535,6 +1617,8 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
                 try:
                     st = fp.stat()
                 except OSError:
+                    continue
+                if _is_icloud_placeholder(st, fname):
                     continue
                 if st.st_size >= min_bytes:
                     inode_key = (st.st_dev, st.st_ino)
@@ -1545,8 +1629,9 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
                     by_size.setdefault(st.st_size, []).append(fp)
                     scanned += 1
                     if scanned >= max_files:
+                        truncated = True
                         break
-            if scanned >= max_files:
+            if scanned >= max_files or time.monotonic() > root_deadline:
                 break
 
     potential = [(sz, paths) for sz, paths in by_size.items() if len(paths) >= 2]
@@ -1554,9 +1639,25 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
     groups: List[Dict[str, Any]] = []
     total_wasted = 0
     for idx, (sz, paths) in enumerate(potential, 1):
+        if time.monotonic() > overall_deadline:
+            truncated = True
+            break
         _update_job(job_id, items_done=idx, detail=paths[0].name)
+        if sz > 10 * 1024 * 1024:
+            sig_groups: Dict[bytes, List[Path]] = {}
+            for p in paths:
+                try:
+                    sig_groups.setdefault(_quick_head_tail_sig(p, sz), []).append(p)
+                except OSError:
+                    continue
+            candidate_paths = [p for grp in sig_groups.values() if len(grp) >= 2 for p in grp]
+        else:
+            candidate_paths = paths
         by_hash: Dict[str, List[Path]] = {}
-        for p in paths:
+        for p in candidate_paths:
+            if time.monotonic() > overall_deadline:
+                truncated = True
+                break
             try:
                 digest = compute_sha256(p)
                 by_hash.setdefault(digest, []).append(p)
@@ -1589,6 +1690,9 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
         "hardlinks_excluded": hardlinks_skipped,
         "duplicate_groups": groups[:50],
         "total_wasted_bytes": total_wasted,
+        "scan_truncated": truncated,
+        "skipped_roots": sorted(set(skipped_roots)),
+        "elapsed_s": round(time.monotonic() - t0, 2),
     }
 
 
@@ -1923,11 +2027,12 @@ def evict_cloud_download(target_path_str: str) -> Dict[str, Any]:
 
 
 def build_smart_cleanup_plan(target_free_gb: Optional[float] = None) -> Dict[str, Any]:
+    t0 = time.monotonic()
     telemetry = get_disk_telemetry(target_free_gb)
     deficit_bytes = max(0, int((telemetry.get("deficit_gb") or 0) * (1024 ** 3)))
     safe_caches = [c for c in scan_system_caches() if c.get("safe_level") == "safe" and c.get("size_bytes", 0) > 0]
-    sub_targets = [t for t in list_granular_clean_targets() if t.get("size_bytes", 0) > 0]
-    dup_scan = find_duplicate_files(min_mb=5.0)
+    sub_targets = [t for t in list_granular_clean_targets(time_budget_s=2.5) if t.get("size_bytes", 0) > 0]
+    dup_scan = find_duplicate_files(min_mb=5.0, time_budget_s=3.0)
     dup_extras: List[Dict[str, Any]] = []
     for grp in dup_scan.get("duplicate_groups", []):
         for f in (grp.get("files") or [])[1:]:
@@ -1948,6 +2053,9 @@ def build_smart_cleanup_plan(target_free_gb: Optional[float] = None) -> Dict[str
         "sub_targets_bytes": sub_bytes,
         "duplicate_extras": dup_extras,
         "duplicate_extras_bytes": dup_bytes,
+        "scan_truncated": bool(dup_scan.get("scan_truncated")),
+        "skipped_roots": dup_scan.get("skipped_roots", []),
+        "elapsed_s": round(time.monotonic() - t0, 2),
     }
 
 

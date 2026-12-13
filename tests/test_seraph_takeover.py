@@ -356,10 +356,34 @@ class SeraphTakeoverTests(unittest.TestCase):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/journal") as rj:
                     self.assertTrue(json.loads(rj.read().decode("utf-8"))["ok"])
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/smart-plan") as rsp:
-                    self.assertTrue(json.loads(rsp.read().decode("utf-8"))["ok"])
+                    sp = json.loads(rsp.read().decode("utf-8"))
+                    self.assertTrue(sp["ok"])
+                    self.assertIn("elapsed_s", sp)
+                    self.assertIn("scan_truncated", sp)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_icloud_placeholder_skip_and_bounded_duplicate_scan(self):
+        from types import SimpleNamespace
+        self.assertTrue(guard._is_icloud_placeholder(SimpleNamespace(st_flags=0, st_blocks=8, st_size=1024), ".video.mp4.icloud"))
+        self.assertTrue(guard._should_skip_dirname("limine.dSYM"))
+        self.assertTrue(guard._should_skip_dirname("App.xcodeproj"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            payload = b"DUPLICATE-PAYLOAD-" * 200
+            (root / "copy1.bin").write_bytes(payload)
+            (root / "copy2.bin").write_bytes(payload)
+            (root / ".ghost.bin.icloud").write_bytes(payload)
+            dsym = root / "App.dSYM"
+            dsym.mkdir()
+            (dsym / "copy3.bin").write_bytes(payload)
+            res = guard.find_duplicate_files(root_str=str(root), min_mb=0.001, time_budget_s=3.0)
+            self.assertTrue(res["ok"])
+            self.assertIn("elapsed_s", res)
+            self.assertIn("scan_truncated", res)
+            self.assertEqual(len(res["duplicate_groups"]), 1)
+            self.assertEqual(res["duplicate_groups"][0]["count"], 2)
 
 
 if __name__ == "__main__":
