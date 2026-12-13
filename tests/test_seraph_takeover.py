@@ -295,6 +295,72 @@ class SeraphTakeoverTests(unittest.TestCase):
         self.assertEqual((nested / "readonly_🔒.txt").read_text(encoding="utf-8"), "immutable-content")
         self.assertEqual((proj / "payload_20mb.bin").stat().st_size, 20 * 1024 * 1024)
 
+    def test_full_live_http_mutation_workflows_end_to_end(self) -> None:
+        """Exercise every real mutation endpoint over live HTTP with CSRF + sacrificial fixtures."""
+        import shutil
+        srv = guard.ThreadedTCPServer(("127.0.0.1", 0), guard.SpaceGuardRequestHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/session") as r:
+                tok = json.loads(r.read().decode("utf-8"))["csrf_token"]
+
+            def _post(path: str, body: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "X-CSG-CSRF-Token": tok,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            with patch.object(Path, "home", return_value=self.root):
+                work_dir = self.root / "Downloads"
+                work_dir.mkdir(exist_ok=True)
+                sample = work_dir / "movie_clip.bin"
+                sample.write_bytes(b"MOVIE" * 4096)
+
+                # 1. Offload -> Restore round-trip over HTTP
+                off = _post("/api/offload", {"file_path": str(sample), "provider_id": "test", "leave_stub": True, "dry_run": False})
+                self.assertTrue(off["ok"])
+                stub_path = off["entry"]["stub_path"]
+                sample.unlink()
+                rest = _post("/api/restore", {"stub_path": stub_path})
+                self.assertTrue(rest["ok"])
+                self.assertTrue(sample.exists())
+
+                # 2. Trash move -> restore -> move -> empty over HTTP
+                tm = _post("/api/trash-move", {"path": str(sample), "confirm_trash": True})
+                self.assertTrue(tm["ok"])
+                tr = _post("/api/trash-restore", {"trash_name": tm["trash_name"]})
+                self.assertTrue(tr["ok"])
+                tm2 = _post("/api/trash-move", {"path": str(sample), "confirm_trash": True})
+                te = _post("/api/trash-empty", {"item_names": [tm2["trash_name"]], "confirm_permanent": True})
+                self.assertTrue(te["ok"])
+                self.assertEqual(te["deleted_count"], 1)
+
+                # 3. Direct confirmed delete over HTTP
+                victim = work_dir / "disposable.bin"
+                victim.write_bytes(b"DEL" * 2048)
+                dl = _post("/api/delete-local-path", {"path": str(victim), "confirm_delete": True})
+                self.assertTrue(dl["ok"])
+                self.assertFalse(victim.exists())
+
+                # 4. Journal & smart-plan GET endpoints
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/journal") as rj:
+                    self.assertTrue(json.loads(rj.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/smart-plan") as rsp:
+                    self.assertTrue(json.loads(rsp.read().decode("utf-8"))["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

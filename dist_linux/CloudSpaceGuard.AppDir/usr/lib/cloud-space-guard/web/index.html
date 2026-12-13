@@ -1309,7 +1309,10 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
         }
       });
       if (tab === 'caches' && !state.projectTargets.length) loadProjectTargets();
-      if (tab === 'explorer' && !state.explorer.items.length) loadExplorer(state.explorer.path || '');
+      if (tab === 'explorer') {
+        if (!state.explorer.items.length) loadExplorer(state.explorer.path || '');
+        loadTrash();
+      }
       if (tab === 'cli') loadRcloneStatus();
     }
 
@@ -1588,6 +1591,9 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
               </button>
               <button onclick="offloadCandidate(${idx}, false)" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white">
                 Copy to Vault
+              </button>
+              <button onclick="moveToTrashCandidate(${idx})" class="px-2.5 py-1 rounded-lg bg-amber-600/80 hover:bg-amber-500 text-xs font-semibold text-white" title="Move to Trash (recoverable; 0 B freed until Trash is emptied)">
+                Trash
               </button>
               <button onclick="confirmDeleteCandidate(${idx})" class="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-xs font-semibold text-white" title="Delete from local disk to reclaim space">
                 Delete
@@ -2293,6 +2299,7 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
               <div class="flex items-center gap-2 shrink-0">
                 <span class="font-mono text-cyan-300 font-semibold">${fmtBytes(item.size_bytes)} (${item.percent}%)</span>
                 <button onclick="addToCollector(${safePath})" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300">+ Stage</button>
+                <button onclick="movePathToTrash(${safePath})" class="px-2 py-0.5 rounded bg-amber-600/80 hover:bg-amber-500 text-white font-semibold">Trash</button>
                 <button onclick="confirmDeletePath(${safePath}, ${Number(item.size_bytes || 0)}, 'Deleting from Storage Explorer permanently removes this local item.')" class="px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 text-white font-semibold">Delete</button>
               </div>
             </div>
@@ -3096,6 +3103,43 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
     }
 
     // ── Intelligent Trash Commander ──
+    function moveToTrashCandidate(idx) {
+      const list = getFilteredCandidates();
+      const c = list[idx];
+      if (!c) return;
+      movePathToTrash(c.path);
+    }
+
+    async function movePathToTrash(targetPath) {
+      if (!targetPath) return;
+      beginWork('Moving to Trash', targetPath);
+      try {
+        const res = await fetch(`${API_BASE}/api/trash-move`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: targetPath, confirm_trash: true })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          showToast(data.error || 'Move to Trash failed', true);
+          recordActivity('Move to Trash', false, `${targetPath}: ${data.error}`);
+          return;
+        }
+        const msg = `Moved ${data.trash_name} to Trash (0 B freed until Trash is emptied)`;
+        showToast(`✓ ${msg}`);
+        recordActivity('Move to Trash', true, msg, {
+          telemetryBefore: data.telemetry_before,
+          telemetryAfter: data.telemetry_after,
+          freedBytes: 0
+        });
+        await loadTrash();
+        await refreshLiveScan(false);
+      } catch (e) {
+        showToast(`Move to Trash error: ${e.message}`, true);
+      } finally {
+        endWork();
+      }
+    }
+
     async function loadTrash() {
       const el = document.getElementById('trash-items-list');
       if (el) el.innerHTML = `<div class="text-slate-400">Scanning Trash contents...</div>`;
