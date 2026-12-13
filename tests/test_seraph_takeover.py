@@ -76,10 +76,14 @@ class SeraphTakeoverTests(unittest.TestCase):
         r_orig = client.get("/api/health", headers={"Host": "127.0.0.1:7474", "Origin": "https://evil.example"})
         self.assertEqual(r_orig.status_code, 403)
 
-        # 3. Same-origin browser POST without CSRF token rejected
+        # 3. Same-origin browser POST with invalid CSRF token rejected
         r_nocsrf = client.post(
             "/api/target",
-            headers={"Host": "127.0.0.1:7474", "Origin": "http://127.0.0.1:7474"},
+            headers={
+                "Host": "127.0.0.1:7474",
+                "Origin": "http://127.0.0.1:7474",
+                "X-CSG-CSRF-Token": "invalid-forged-token",
+            },
             json={"target_free_gb": 50},
         )
         self.assertEqual(r_nocsrf.status_code, 403)
@@ -258,6 +262,38 @@ class SeraphTakeoverTests(unittest.TestCase):
             self.assertTrue(emp["ok"])
             self.assertEqual(emp["deleted_count"], 1)
             self.assertEqual(len(guard.list_trash_items()["items"]), 0)
+
+    def test_scale_unicode_empty_readonly_and_throughput(self) -> None:
+        import time
+
+        proj = self.root / "unicode_proj_🚀"
+        nested = proj / "sub_café_日本語"
+        nested.mkdir(parents=True)
+        empty_f = nested / "empty_zero.txt"
+        empty_f.write_bytes(b"")
+        ro_f = nested / "readonly_🔒.txt"
+        ro_f.write_text("immutable-content", encoding="utf-8")
+        os.chmod(ro_f, 0o444)
+        big_f = proj / "payload_20mb.bin"
+        big_f.write_bytes(os.urandom(20 * 1024 * 1024))
+
+        t0 = time.perf_counter()
+        off = guard.verify_and_offload_file(str(proj), "test", leave_stub=True)
+        elapsed = max(0.0001, time.perf_counter() - t0)
+        self.assertTrue(off["ok"], off)
+        mb_per_s = 20.0 / elapsed
+        self.assertGreater(mb_per_s, 1.0)
+
+        # Remove original (restoring write perms on ro_f first for rmtree) and verify Unicode/empty/readonly restore
+        os.chmod(ro_f, 0o644)
+        import shutil
+        shutil.rmtree(proj)
+        rest = guard.restore_from_stub(off["entry"]["stub_path"])
+        self.assertTrue(rest["ok"], rest)
+        self.assertTrue((nested / "empty_zero.txt").exists())
+        self.assertEqual((nested / "empty_zero.txt").stat().st_size, 0)
+        self.assertEqual((nested / "readonly_🔒.txt").read_text(encoding="utf-8"), "immutable-content")
+        self.assertEqual((proj / "payload_20mb.bin").stat().st_size, 20 * 1024 * 1024)
 
 
 if __name__ == "__main__":
