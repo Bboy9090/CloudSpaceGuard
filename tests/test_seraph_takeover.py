@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import space_guard_agent as guard
@@ -62,6 +63,41 @@ class SeraphTakeoverTests(unittest.TestCase):
         for p in reversed(self._patches):
             p.stop()
         self._tmp.cleanup()
+
+    def test_wsl_release_is_not_chromeos(self) -> None:
+        with patch.object(guard.platform, "system", return_value="Linux"), patch.object(
+            Path, "exists", return_value=False
+        ):
+            for release, expected in [
+                ("4.4.0-19041-microsoft", "linux"),
+                ("6.6.87.2-microsoft-standard-WSL2", "linux"),
+                ("5.15.0-cros", "chromeos"),
+            ]:
+                with self.subTest(release=release), patch.object(guard.platform, "release", return_value=release):
+                    self.assertEqual(guard.detect_os_profile(), expected)
+
+    def test_trash_file_with_windows_stat_shape(self) -> None:
+        item = self.trash_dir / "fixture.bin"
+        item.write_bytes(b"fixture")
+        real_stat, real_lstat = Path.stat, Path.lstat
+        def without_blocks(result):
+            return SimpleNamespace(st_mode=result.st_mode, st_mtime=result.st_mtime, st_size=result.st_size)
+        def stat_for_fixture(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            return without_blocks(result) if path == item else result
+        def lstat_for_fixture(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            return without_blocks(result) if path == item else result
+        with patch.object(Path, "stat", stat_for_fixture), patch.object(Path, "lstat", lstat_for_fixture):
+            result = guard.list_trash_items()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["total_bytes"], 7)
+            self.assertFalse(guard.empty_trash_items([item.name])["ok"])
+            self.assertTrue(item.exists())
+            result = guard.empty_trash_items([item.name], confirm_permanent=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["freed_bytes"], 0)
+        self.assertFalse(item.exists())
 
     @unittest.skipUnless(HAS_FLASK, "flask not installed in test python")
     def test_flask_security_boundary_rejects_evil_host_origin_csrf_and_silent_json(self) -> None:

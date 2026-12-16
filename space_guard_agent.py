@@ -27,6 +27,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socketserver
@@ -221,7 +222,7 @@ def detect_os_profile() -> str:
     if sys_name == "windows":
         return "windows"
     if sys_name == "linux":
-        if Path("/mnt/chromeos").exists() or "cros" in platform.release().lower():
+        if Path("/mnt/chromeos").exists() or re.search(r"(?:^|[-_.])cros(?:$|[-_.])", platform.release().lower()):
             return "chromeos"
         return "linux"
     return "linux"
@@ -1724,6 +1725,12 @@ def _save_trash_manifest(data: Dict[str, Dict[str, Any]]) -> None:
         _atomic_write_text(TRASH_MANIFEST_FILE, json.dumps(data, indent=2), mode=0o600)
 
 
+def _allocated_file_bytes(st: os.stat_result) -> Optional[int]:
+    """Allocation is unknown when the platform exposes no POSIX block count."""
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else None
+
+
 def list_trash_items() -> Dict[str, Any]:
     trash_dir = _get_trash_dir()
     if not trash_dir.exists():
@@ -1737,8 +1744,15 @@ def list_trash_items() -> Dict[str, Any]:
                 continue
             is_dir = child.is_dir() and not child.is_symlink()
             try:
-                sz = dir_size_bytes(child, max_entries=5000) if is_dir else (child.stat().st_blocks * 512 if not child.is_symlink() else 0)
-                mtime = datetime.datetime.fromtimestamp(child.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                st = child.lstat()
+                if is_dir:
+                    sz = dir_size_bytes(child, max_entries=5000)
+                elif child.is_symlink():
+                    sz = 0
+                else:
+                    allocated = _allocated_file_bytes(st)
+                    sz = st.st_size if allocated is None else allocated
+                mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
             except OSError:
                 sz = 0
                 mtime = ""
@@ -1758,7 +1772,7 @@ def list_trash_items() -> Dict[str, Any]:
             "trash_dir": str(trash_dir),
             "total_bytes": total_bytes,
             "items": items,
-            "note": "Items in Trash still occupy disk space until permanently emptied.",
+            "note": "Sizes may be logical estimates where allocation is unavailable.",
         }
     except PermissionError:
         return {"ok": False, "error": f"Permission denied reading Trash ({trash_dir}). Grant Full Disk Access if on macOS."}
@@ -1861,8 +1875,9 @@ def empty_trash_items(item_names: List[str], confirm_permanent: bool = False) ->
         if not target.exists() or target.is_symlink():
             errors.append(f"Not found or symlink: {name}")
             continue
-        sz = dir_size_bytes(target) if target.is_dir() else (target.stat().st_blocks * 512)
         try:
+            # Never report logical bytes as reclaimed allocation on platforms without st_blocks.
+            sz = dir_size_bytes(target) if target.is_dir() else (_allocated_file_bytes(target.stat()) or 0)
             if target.is_dir():
                 shutil.rmtree(target)
             else:
