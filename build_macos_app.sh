@@ -154,11 +154,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let resPath = Bundle.main.resourcePath else { return }
         let scriptPath = (resPath as NSString).appendingPathComponent("space_guard_agent.py")
         let candidates = [
-            "/usr/local/bin/python3.11",
-            "/opt/homebrew/bin/python3",
-            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/usr/bin/python3",
             "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
-            "/usr/bin/python3"
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3.11",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
         ]
         guard let pyBin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
         let proc = Process()
