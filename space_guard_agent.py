@@ -2178,7 +2178,7 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         if require_csrf_if_browser and (self.headers.get("Origin") or self.headers.get("Referer")):
             tok = self.headers.get("X-CSG-CSRF-Token")
-            if tok is not None and not hmac.compare_digest(tok, _CSRF_TOKEN):
+            if tok is None or not tok.isascii() or not hmac.compare_digest(tok, _CSRF_TOKEN):
                 self._send_json({"ok": False, "error": "Invalid session CSRF token"}, status=403)
                 return False
         return True

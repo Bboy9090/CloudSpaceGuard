@@ -67,7 +67,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
 
         if request.method == "POST" and (origin or referer) and agent is not None:
             tok = request.headers.get("X-CSG-CSRF-Token")
-            if tok is not None and not hmac.compare_digest(tok, agent._CSRF_TOKEN):
+            if tok is None or not tok.isascii() or not hmac.compare_digest(tok, agent._CSRF_TOKEN):
                 return jsonify({"ok": False, "error": "Invalid session CSRF token"}), 403
 
     @app.route("/")

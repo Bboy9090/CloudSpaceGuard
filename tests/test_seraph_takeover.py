@@ -112,6 +112,22 @@ class SeraphTakeoverTests(unittest.TestCase):
         r_orig = client.get("/api/health", headers={"Host": "127.0.0.1:7474", "Origin": "https://evil.example"})
         self.assertEqual(r_orig.status_code, 403)
 
+        # Browser mutations must fail closed when the token is absent or malformed.
+        prior_config = (self.state_dir / "config.json")
+        before = prior_config.read_bytes() if prior_config.exists() else None
+        for header, value in (("Origin", "http://127.0.0.1:7474"),
+                              ("Referer", "http://127.0.0.1:7474/")):
+            for malformed in (None, "é"):
+                with self.subTest(header=header, token=malformed):
+                    headers = {"Host": "127.0.0.1:7474", header: value}
+                    if malformed is not None:
+                        headers["X-CSG-CSRF-Token"] = malformed
+                    rejected = client.post("/api/target", headers=headers,
+                                           json={"target_free_gb": 39})
+                    self.assertEqual(rejected.status_code, 403)
+                    self.assertEqual(prior_config.read_bytes() if prior_config.exists() else None,
+                                     before)
+
         # 3. Same-origin browser POST with invalid CSRF token rejected
         r_nocsrf = client.post(
             "/api/target",

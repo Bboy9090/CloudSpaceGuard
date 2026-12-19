@@ -169,12 +169,29 @@ class TestCloudSpaceGuardEndToEnd(unittest.TestCase):
                 self.assertTrue(data["ok"])
                 self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
 
+            # The browser boundary must reject a missing token before any config mutation.
+            without_token = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/target",
+                data=json.dumps({"target_free_gb": 71.0}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            prior_target = csg.load_config()["target_free_gb"]
+            with self.assertRaises(urllib.error.HTTPError) as missing_token:
+                urllib.request.urlopen(without_token, timeout=5)
+            self.assertEqual(missing_token.exception.code, 403)
+            self.assertEqual(csg.load_config()["target_free_gb"], prior_target)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/session", timeout=5) as session:
+                token = json.loads(session.read().decode("utf-8"))["csrf_token"]
+            self.assertTrue(token)
             same_origin = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/target",
                 data=json.dumps({"target_free_gb": 73.0}).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
                     "Origin": f"http://127.0.0.1:{port}",
+                    "X-CSG-CSRF-Token": token,
                 },
                 method="POST",
             )
@@ -217,6 +234,7 @@ class TestCloudSpaceGuardEndToEnd(unittest.TestCase):
                     "Content-Type": "application/json",
                     "Content-Length": str(csg.MAX_HTTP_BODY_BYTES + 1),
                     "Origin": f"http://127.0.0.1:{port}",
+                    "X-CSG-CSRF-Token": token,
                 },
             )
             response = conn.getresponse()
