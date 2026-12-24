@@ -1703,6 +1703,54 @@ def scan_exact_duplicates(root_str: Optional[str] = None, min_kb: int = 512) -> 
 
 
 # ── Intelligent Trash Commander ──
+_PROTECTED_PATH_COMPONENTS = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "Keychains"})
+_PROTECTED_HOME_TOP_LEVEL = frozenset({".config", ".local", ".cloud-space-guard"})
+_PROTECTED_HOME_FILES = frozenset({".netrc", ".git-credentials", ".pypirc"})
+
+
+def _protected_path_reason(path: Path) -> Optional[str]:
+    """Explain why a user-initiated delete, trash or restore must refuse ``path``.
+
+    Credential stores and application configuration are refused wherever they
+    appear under the home directory, so a confirmed action can never remove keys
+    or secrets. Pass a path that will be resolved here, so a symlinked alias is
+    judged by its real location. Returns None when the path is allowed.
+    """
+    home = Path.home().resolve()
+    try:
+        rel = path.resolve().relative_to(home)
+    except ValueError:
+        return f"outside the authorized user roots: {path}"
+    parts = rel.parts
+    if not parts:
+        return "the home directory itself is protected"
+    if parts[0] in _PROTECTED_HOME_TOP_LEVEL:
+        return f"'{parts[0]}' holds application configuration and credentials"
+    if len(parts) == 1 and parts[0] in _PROTECTED_HOME_FILES:
+        return f"'{parts[0]}' holds credentials"
+    if any(part in _PROTECTED_PATH_COMPONENTS for part in parts):
+        return "it is inside a credential store"
+    return None
+
+
+def _move_no_replace(source: Path, destination: Path) -> None:
+    """Move ``source`` to ``destination`` without ever replacing an existing path.
+
+    Same-filesystem moves use the no-replace rename; a cross-device move is
+    refused if the destination appears before the copy starts. Failure leaves
+    the source in place.
+    """
+    try:
+        _rename_directory_no_replace(source, destination)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "destination exists", str(destination))
+    shutil.move(str(source), str(destination))
+
+
 def _get_trash_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / ".Trash"
@@ -1795,8 +1843,14 @@ def move_to_trash(target_path_str: str, confirm_trash: bool = False) -> Dict[str
         return {"ok": False, "error": f"Refused protected directory: {src}"}
     if not (src.is_relative_to(home) or src.is_relative_to(STATE_DIR.resolve().parent)):
         return {"ok": False, "error": f"Refused path outside authorized user/workspace roots: {src}"}
+    reason = _protected_path_reason(src)
+    if reason:
+        return {"ok": False, "error": f"Refused to trash {src}: {reason}."}
 
     trash_dir = _get_trash_dir()
+    trash_root = trash_dir.resolve()
+    if src == trash_root or src.is_relative_to(trash_root):
+        return {"ok": False, "error": "Refused: the Trash folder cannot be trashed again."}
     trash_dir.mkdir(parents=True, exist_ok=True)
     dest_name = src.name
     dest = trash_dir / dest_name
@@ -1805,7 +1859,7 @@ def move_to_trash(target_path_str: str, confirm_trash: bool = False) -> Dict[str
         dest = trash_dir / dest_name
     tel_before = get_disk_telemetry()
     sz = dir_size_bytes(src) if src.is_dir() else src.stat().st_size
-    shutil.move(str(src), str(dest))
+    _move_no_replace(src, dest)
     manifest = _load_trash_manifest()
     manifest[dest_name] = {
         "original_path": str(src),
@@ -1847,10 +1901,16 @@ def restore_from_trash(trash_name: str) -> Dict[str, Any]:
     if not rec or not rec.get("original_path"):
         return {"ok": False, "error": "Original destination unknown for this Trash item; restore manually."}
     dest = Path(rec["original_path"]).expanduser()
+    reason = _protected_path_reason(dest)
+    if reason:
+        return {"ok": False, "error": f"Refused to restore to {dest}: {reason}."}
     if os.path.lexists(dest):
         return {"ok": False, "error": f"Restore destination already exists: {dest}"}
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), str(dest))
+    try:
+        _move_no_replace(src, dest)
+    except FileExistsError:
+        return {"ok": False, "error": f"Restore destination already exists: {dest}"}
     manifest.pop(trash_name, None)
     _save_trash_manifest(manifest)
     return {"ok": True, "restored_path": str(dest), "trash_name": trash_name}
@@ -2093,6 +2153,9 @@ def delete_local_path(target_path_str: str, confirm_delete: bool = False) -> Dic
         return {"ok": False, "error": f"Refused: '{req_path}' is outside authorized user/workspace roots."}
     if req_path.is_relative_to(STATE_DIR.resolve()):
         return {"ok": False, "error": f"Refused: cannot delete CloudSpaceGuard ledger/state files ({req_path})."}
+    reason = _protected_path_reason(req_path)
+    if reason:
+        return {"ok": False, "error": f"Refused to delete {req_path}: {reason}."}
 
     telemetry_before = get_disk_telemetry()
     is_dir = req_path.is_dir()

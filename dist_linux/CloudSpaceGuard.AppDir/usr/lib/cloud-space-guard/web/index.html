@@ -1428,11 +1428,19 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       } catch (_) {}
     }
 
-    function autoSelectForTarget() {
+    async function autoSelectForTarget() {
+      if (!state.candidates || !state.candidates.length) {
+        try {
+          const res = await fetch(`${API_BASE}/api/candidates?min_mb=25`);
+          const data = await res.json();
+          if (Array.isArray(data.candidates)) state.candidates = data.candidates;
+        } catch (e) {}
+      }
+      if (typeof switchTab === 'function') switchTab('offload');
       state.selectedFiles.clear();
       let neededBytes = (state.telemetry.deficit_gb || 0) * (1024 ** 3);
-      for (const c of state.candidates) {
-        if (neededBytes <= 0) break;
+      for (const c of (state.candidates || [])) {
+        if (neededBytes <= 0 && state.selectedFiles.size > 0) break;
         state.selectedFiles.add(c.path);
         neededBytes -= c.size_bytes;
       }
@@ -2986,15 +2994,20 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       const body = document.getElementById('smart-plan-body');
       modal.classList.remove('hidden');
       body.innerHTML = `<div class="text-slate-400">Scanning safe caches, build sub-targets, and exact duplicates...</div>`;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 15000);
       try {
         const tgt = state.telemetry.target_free_gb || 74;
-        const res = await fetch(`${API_BASE}/api/smart-plan?target_gb=${encodeURIComponent(tgt)}`);
+        const res = await fetch(`${API_BASE}/api/smart-plan?target_gb=${encodeURIComponent(tgt)}`, { signal: ac.signal });
+        clearTimeout(timer);
         const d = await res.json();
         if (!d.ok) {
           body.innerHTML = `<div class="text-rose-300">${escHtml(d.error || 'Could not compute plan')}</div>`;
           return;
         }
+        const truncNote = d.scan_truncated ? `<div class="p-2 rounded-lg bg-amber-950/50 border border-amber-500/30 text-[11px] text-amber-200">Partial duplicate scan (completed in ${d.elapsed_s || '?'}s; time-capped${(d.skipped_roots || []).length ? ': ' + escHtml(d.skipped_roots.join(', ')) : ''}).</div>` : '';
         body.innerHTML = `
+          ${truncNote}
           <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap justify-between gap-2">
             <span>Target Deficit: <strong class="text-amber-300">${fmtBytes(d.deficit_bytes)}</strong></span>
             <span>Estimated Safe + Duplicate Reclaim: <strong class="text-emerald-300">${fmtBytes(d.estimated_reclaim_bytes)}</strong></span>
@@ -3022,7 +3035,8 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
           </div>
         `;
       } catch (e) {
-        body.innerHTML = `<div class="text-rose-300">Plan error: ${escHtml(e.message)}</div>`;
+        clearTimeout(timer);
+        body.innerHTML = `<div class="text-rose-300">Plan error: ${escHtml(e.name === 'AbortError' ? 'Scan timed out after 15s' : e.message)}</div>`;
       }
     }
 
@@ -3071,11 +3085,24 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
       goBtn.classList.add('hidden');
       body.innerHTML = `<div class="text-slate-400">Auto-allocating caches, build sub-targets, cloud evictions, and duplicates...</div>`;
       sumEl.textContent = 'Scanning...';
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 15000);
       try {
         const tgt = state.telemetry.target_free_gb || 74;
-        const res = await fetch(`${API_BASE}/api/smart-plan?target_gb=${encodeURIComponent(tgt)}`);
-        const d = await res.json();
+        const [planRes, candRes] = await Promise.all([
+          fetch(`${API_BASE}/api/smart-plan?target_gb=${encodeURIComponent(tgt)}`, { signal: ac.signal }),
+          (!state.candidates || !state.candidates.length)
+            ? fetch(`${API_BASE}/api/candidates?min_mb=25`, { signal: ac.signal }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        clearTimeout(timer);
+        const d = await planRes.json();
+        if (candRes && candRes.ok) {
+          const cd = await candRes.json().catch(() => null);
+          if (cd && Array.isArray(cd.candidates)) state.candidates = cd.candidates;
+        }
         if (!d.ok) {
+          sumEl.textContent = 'Scan failed';
           body.innerHTML = `<div class="text-rose-300">${escHtml(d.error || 'Could not build auto-optimize plan')}</div>`;
           return;
         }
@@ -3089,7 +3116,8 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
         sumEl.innerHTML = `Estimated space freed: <strong class="text-emerald-300">${fmtBytes(estFree)}</strong>`;
         goBtn.classList.remove('hidden');
 
-        body.innerHTML = `
+        const truncNote = d.scan_truncated ? `<div class="p-2 rounded-lg bg-amber-950/50 border border-amber-500/30 text-[11px] text-amber-200 mb-2">Partial scan (${d.elapsed_s || '?'}s time budget${(d.skipped_roots || []).length ? '; capped: ' + escHtml(d.skipped_roots.join(', ')) : ''}).</div>` : '';
+        body.innerHTML = truncNote + `
           <label class="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex items-start gap-2.5 cursor-pointer">
             <input type="checkbox" id="opt-chk-caches" checked class="accent-emerald-400 mt-0.5" />
             <div class="flex-1">
@@ -3127,7 +3155,9 @@ rclone copy --checksum ./archive.tar.zst r2:my-vault/</code></pre>
           </label>
         `;
       } catch (e) {
-        body.innerHTML = `<div class="text-rose-300">Auto-optimize error: ${escHtml(e.message)}</div>`;
+        clearTimeout(timer);
+        sumEl.textContent = 'Scan failed';
+        body.innerHTML = `<div class="text-rose-300">Auto-optimize error: ${escHtml(e.name === 'AbortError' ? 'Scan timed out after 15s' : e.message)}</div>`;
       }
     }
 
