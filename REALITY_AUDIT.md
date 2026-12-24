@@ -37,7 +37,7 @@
 ### Classification
 | Feature | Classification | Evidence and limits |
 |---|---|---|
-| Refusal of credential and config paths on delete, trash and restore | `REAL — AUTOMATED TESTED` | `tests/test_lane_20261224_harden.py`: 13 negative cases fail on `main`. Limit: a component-name denylist, not exhaustive. Windows credential stores (e.g. under `AppData`), browser profiles and `.env` files are **not** covered. |
+| Refusal of credential and config paths on delete, trash and restore | `REAL — AUTOMATED TESTED` | `tests/test_lane_20261224_harden.py`: the refusal and race tests fail on `main`; the positive controls pass on both trees. Limit: a component-name denylist, not exhaustive. Windows credential stores (e.g. under `AppData`), browser profiles and `.env` files are **not** covered. |
 | No-replace move (`_move_no_replace`) | `REAL — AUTOMATED TESTED` | Linux locally; macOS and Windows in CI job `restore-race-platforms`. The cross-device fallback is `TEST FIXTURE / SIMULATION` only (not run across real filesystems). |
 | Trash-into-itself refusal | `REAL — AUTOMATED TESTED` | Linux locally. |
 | Tampered-manifest restore refusal | `REAL — AUTOMATED TESTED` | The tampering is simulated by writing the manifest directly. |
