@@ -16,3 +16,45 @@
 - **[LIMITATION]** Local sync-folder copies (`Google Drive`, `iCloud Drive`, `OneDrive`, `Dropbox` mounts) do **not** prove remote cloud durability; genuine remote checksum verification requires `rclone` (`rclone copy --checksum` + `rclone check`)
 - **[PLATFORM / UNVERIFIED]** Windows MSIX installer build and live Windows GUI launch remain unexecuted on this macOS host (`restore-race-platforms` runs automated tests on `windows-latest` via GitHub Actions CI)
 - **[PLATFORM / UNVERIFIED]** ChromeOS Crostini container access does not grant unrestricted access to the ChromeOS host filesystem
+
+---
+
+## Hardening wave — 2026-12-24 (PR #15, branch `fix/cloudspaceguard-lane-20261224-harden`)
+
+**Source base:** `main` d10596a (PR #14). **Head reviewed:** `e0865da9eefefe9a7efb06db00fb188df8b659ed`.
+**Linux bundle SHA-256:** `438b62197d735ee69a2a1e29e548f46ff6f6519c771b8fa8baf534c12cd8d676` (`dist_linux/CloudSpaceGuard-Linux-Universal.tar.gz`).
+
+**Policy files reviewed before work:** `CLAUDE.md`, `AGENTS.md`, `INTEGRITY_POLICY.md`, `ZERO_ILLUSION_STANDARD.md`, `BRAND_POLICY.md`, `product-identity.json`.
+**Not present in repo:** `scripts/seraph_preflight.py` and a separate canonical handoff file. This section serves as the handoff record.
+**Allowed paths for this wave:** `space_guard_agent.py`, `tests/test_lane_20261224_harden.py`, `.github/workflows/ci.yml`, the rebuilt Linux bundle, this file.
+**Rollback:** close PR #15 and delete the branch; `main` is unchanged.
+
+### Findings and fixes
+- **Credential and config stores could be deleted.** `delete_local_path` and `move_to_trash` only protected exact home roots, so a confirmed request could remove `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.local`, `~/.cloud-space-guard`, `~/.netrc`, `~/.git-credentials`, `~/.pypirc` or any `Keychains` folder. A symlinked alias into those folders was also reachable. **Fixed:** `_protected_path_reason()` judges the resolved location and is applied to delete, trash and restore.
+- **Trash folder could be moved into itself.** **Fixed:** refused.
+- **Restore could replace a file created after its existence check** (`shutil.move`), and it trusted the destination from the manifest file. **Fixed:** the destination is validated, and the move uses `_move_no_replace()`. A failed publish leaves the item in Trash.
+
+### Classification
+| Feature | Classification | Evidence and limits |
+|---|---|---|
+| Refusal of credential and config paths on delete, trash and restore | `REAL — AUTOMATED TESTED` | `tests/test_lane_20261224_harden.py`: 13 negative cases fail on `main`. Limit: a component-name denylist, not exhaustive. Windows credential stores (e.g. under `AppData`), browser profiles and `.env` files are **not** covered. |
+| No-replace move (`_move_no_replace`) | `REAL — AUTOMATED TESTED` | Linux locally; macOS and Windows in CI job `restore-race-platforms`. The cross-device fallback is `TEST FIXTURE / SIMULATION` only (not run across real filesystems). |
+| Trash-into-itself refusal | `REAL — AUTOMATED TESTED` | Linux locally. |
+| Tampered-manifest restore refusal | `REAL — AUTOMATED TESTED` | The tampering is simulated by writing the manifest directly. |
+| Extracted Linux bundle (HTTP API, throwaway home) | `REAL — AUTOMATED TESTED` | Linux container only: offload keeps the source, restore refuses existing targets, bulk clean returns 403. |
+| Live macOS app, Windows GUI, signed or notarized artifacts | `NOT IMPLEMENTED` for this wave | Not run. |
+| Provider-side durability of cloud uploads | `PARTIAL / BLOCKED` | Unchanged; sync-folder copies still prove local copies only. |
+
+### Commands and results
+- `python -m py_compile space_guard_agent.py` — OK.
+- `scripts/zies_gate.py` — `[ZIES GATE PASSED] CloudSpaceGuard`.
+- `scripts/verify_product_identity.py` — source metadata match (8 fields); installed UI, binary and store **not verified**.
+- `tests/check_dashboard_syntax.cjs` — OK.
+- Local unittest run with Flask 3.1.2 (CI pins this): `test_seraph_takeover`, `test_offload_safety_regressions`, `test_data_safety_lifecycle`, `test_directory_restore_race`, `test_file_restore_race`, `test_lane_20261204_safety`, `test_lane_20261224_harden`, `test_product_identity` — 78 tests OK, plus 9 `test_store_audit` tests OK (tests 09 and 11 need macOS bundles and are not run here).
+- Extracted Linux bundle smoke test — `SMOKE_OK`.
+- GitHub CI run `51667907095` on `e0865da`: all five jobs green (`portable-safety`, `macos-bundle`, `identity`, `restore-race-platforms` on macOS and Windows).
+
+### Not verified in this wave
+- Behaviour on real user data (none touched; all tests use temporary fake homes).
+- Windows and macOS trash locations, since the tests fake the home directory.
+- Any release, signing, store or deployment step (none performed).
