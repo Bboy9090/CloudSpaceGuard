@@ -27,6 +27,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socketserver
@@ -221,7 +222,7 @@ def detect_os_profile() -> str:
     if sys_name == "windows":
         return "windows"
     if sys_name == "linux":
-        if Path("/mnt/chromeos").exists() or "cros" in platform.release().lower():
+        if Path("/mnt/chromeos").exists() or re.search(r"(?:^|[-_.])cros(?:$|[-_.])", platform.release().lower()):
             return "chromeos"
         return "linux"
     return "linux"
@@ -422,7 +423,31 @@ def discover_cloud_providers() -> List[Dict[str, Any]]:
     return providers
 
 
-def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: float = 5) -> int:
+def _is_icloud_placeholder(st: os.stat_result, name: str) -> bool:
+    """Return True for macOS iCloud dataless placeholders (.icloud or SF_DATALESS) or 0-block evicted files."""
+    if name.endswith(".icloud"):
+        return True
+    if sys.platform == "darwin":
+        sf_dataless = 0x40000000
+        if (getattr(st, "st_flags", 0) & sf_dataless) != 0:
+            return True
+        if getattr(st, "st_blocks", 1) == 0 and st.st_size > 0:
+            return True
+    return False
+
+
+_SKIP_WALK_EXTS = (".dSYM", ".xcodeproj", ".xcworkspace", ".app", ".framework", ".simruntime")
+_SKIP_WALK_DIRS = {
+    "node_modules", "target", "build", "DerivedData", "__pycache__",
+    "CloudSpaceGuard_Vault", "Pods", "Library", "venv", ".venv", "dist",
+}
+
+
+def _should_skip_dirname(dname: str) -> bool:
+    return dname.startswith(".") or dname in _SKIP_WALK_DIRS or dname.endswith(_SKIP_WALK_EXTS)
+
+
+def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: float = 1.5) -> int:
     """Estimate on-disk size. Scans pass a cap for speed; space accounting
     passes ``max_entries=None`` so the fallback walk is never truncated."""
     if not path.exists():
@@ -433,8 +458,9 @@ def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: f
         except OSError:
             return 0
     if os.name == "posix":
+        effective_timeout = 5.0 if max_entries is None else du_timeout
         try:
-            res = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=du_timeout)
+            res = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=effective_timeout)
             if res.returncode == 0 and res.stdout:
                 kb = int(res.stdout.split()[0])
                 return kb * 1024
@@ -442,7 +468,10 @@ def dir_size_bytes(path: Path, max_entries: Optional[int] = 25000, du_timeout: f
             pass
     total = 0
     count = 0
+    t0 = time.monotonic()
     for root, _dirs, files in os.walk(path):
+        if max_entries is not None and (time.monotonic() - t0) > du_timeout:
+            return total
         for f in files:
             count += 1
             if max_entries is not None and count > max_entries:
@@ -480,8 +509,12 @@ def discover_project_build_caches() -> List[Path]:
 
 
 _CACHE_TIMESTAMP = 0.0
+_CANDIDATES_TIMESTAMP = 0.0
+_GRANULAR_TIMESTAMP = 0.0
 _CACHED_CACHES: List[Dict[str, Any]] = []
 _CACHED_CANDIDATES: List[Dict[str, Any]] = []
+_CACHED_GRANULAR_TARGETS: List[Dict[str, Any]] = []
+_SCAN_LOCK = threading.Lock()
 
 def _is_process_running(proc_name: str) -> bool:
     if not proc_name or sys.platform == "win32":
@@ -493,11 +526,12 @@ def _is_process_running(proc_name: str) -> bool:
         return False
 
 
-def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
+def scan_system_caches(force_refresh: bool = False, time_budget_s: float = 4.5) -> List[Dict[str, Any]]:
     global _CACHE_TIMESTAMP, _CACHED_CACHES
     now = time.time()
     if not force_refresh and _CACHED_CACHES and (now - _CACHE_TIMESTAMP < 60.0):
         return _CACHED_CACHES
+    t0 = time.monotonic()
     home = Path.home()
     candidates = [
         {
@@ -610,9 +644,11 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
         "linux_xdg_cache": ("requires_detailed_review", ""),
     }
     for item in candidates:
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         p: Path = item["path"]
         if p.exists():
-            sz = dir_size_bytes(p)
+            sz = dir_size_bytes(p, max_entries=5000, du_timeout=1.0)
             if sz > 1024 * 1024:
                 rec_tier, proc_name = tier_map.get(item["id"], ("low_risk_regenerable" if item["safe_level"] == "safe" else "requires_detailed_review", ""))
                 proc_active = _is_process_running(proc_name) if proc_name else False
@@ -636,8 +672,8 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
     rust_targets = [p for p in proj_caches if p.name == "target"]
     node_mods = [p for p in proj_caches if p.name == "node_modules"]
 
-    if rust_targets:
-        total_rust = sum(dir_size_bytes(p) for p in rust_targets)
+    if rust_targets and (time.monotonic() - t0) < time_budget_s:
+        total_rust = sum(dir_size_bytes(p, max_entries=5000, du_timeout=0.8) for p in rust_targets)
         if total_rust > 10 * 1024 * 1024:
             results.append({
                 "id": "projects_rust_targets",
@@ -652,8 +688,8 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
                 "size_mb": round(total_rust / (1024 ** 2), 1),
             })
 
-    if node_mods:
-        total_nm = sum(dir_size_bytes(p) for p in node_mods)
+    if node_mods and (time.monotonic() - t0) < time_budget_s:
+        total_nm = sum(dir_size_bytes(p, max_entries=5000, du_timeout=0.8) for p in node_mods)
         if total_nm > 10 * 1024 * 1024:
             results.append({
                 "id": "projects_node_modules",
@@ -674,19 +710,19 @@ def scan_system_caches(force_refresh: bool = False) -> List[Dict[str, Any]]:
     return results
 
 
-def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = False) -> List[Dict[str, Any]]:
-    global _CACHED_CANDIDATES
-    if not force_refresh and _CACHED_CANDIDATES:
+def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = False, time_budget_s: float = 4.5) -> List[Dict[str, Any]]:
+    global _CACHED_CANDIDATES, _CANDIDATES_TIMESTAMP
+    now = time.time()
+    if not force_refresh and _CACHED_CANDIDATES and (now - _CANDIDATES_TIMESTAMP < 30.0):
         return _CACHED_CANDIDATES
+    t0 = time.monotonic()
     home = Path.home()
     min_bytes = int(min_size_mb * 1024 * 1024)
     search_roots = [
         home / "Downloads",
-        home / "Documents",
         home / "Desktop",
+        home / "Documents",
         home / "Movies",
-        home / "Library" / "Mobile Documents" / "com~apple~CloudDocs",
-        home / "Library" / "CloudStorage",
     ]
 
     candidates: List[Dict[str, Any]] = []
@@ -694,14 +730,15 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
 
     # 1. Include large project worktree snapshots in ~/Projects so user can archive+offload them to Google Drive / iCloud Drive
     projects_dir = home / "Projects"
-    if projects_dir.exists():
+    if projects_dir.exists() and (time.monotonic() - t0) < 1.5:
         try:
             for proj in sorted(projects_dir.iterdir()):
+                if (time.monotonic() - t0) > 1.5:
+                    break
                 if not proj.is_dir() or proj.is_symlink() or proj.name.startswith("."):
                     continue
                 try:
-                    # Quick du measurement with strict timeout to keep UI instant
-                    res = subprocess.run(["du", "-sk", str(proj)], capture_output=True, text=True, timeout=0.8)
+                    res = subprocess.run(["du", "-sk", str(proj)], capture_output=True, text=True, timeout=0.6)
                     if res.returncode == 0 and res.stdout:
                         sz = int(res.stdout.split()[0]) * 1024
                     else:
@@ -730,26 +767,25 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
         except OSError:
             pass
 
-    # 2. Scan individual large files in user folders
+    # 2. Scan individual large files in user folders with per-root time budgets
+    per_root_budget = max(0.8, (time_budget_s - (time.monotonic() - t0)) / max(1, len(search_roots)))
     for root in search_roots:
         if not root.exists():
             continue
+        root_deadline = time.monotonic() + per_root_budget
         try:
             for dirpath, dirnames, filenames in os.walk(root):
-                # Prune build artifacts, index stores, and version control directories
-                dirnames[:] = [
-                    d for d in dirnames
-                    if not d.startswith(".") and d not in {
-                        "node_modules", "target", "build", "DerivedData", "__pycache__",
-                        "CloudSpaceGuard_Vault", "Pods", "Library", "venv", ".venv", "dist"
-                    }
-                ]
-                # Enforce max depth of 4 to keep search instantaneous
+                if time.monotonic() > root_deadline:
+                    dirnames.clear()
+                    break
+                dirnames[:] = [d for d in dirnames if not _should_skip_dirname(d)]
                 rel_depth = len(Path(dirpath).relative_to(root).parts)
                 if rel_depth >= 4:
                     dirnames.clear()
                 for fname in filenames:
-                    if fname.endswith(".cloudstub") or fname.startswith(".DS_Store"):
+                    if time.monotonic() > root_deadline:
+                        break
+                    if fname.endswith((".cloudstub", ".icloud")) or fname.startswith(".DS_Store"):
                         continue
                     fpath = Path(dirpath) / fname
                     if str(fpath) in seen_paths or fpath.is_symlink():
@@ -757,6 +793,8 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
                     try:
                         st = fpath.stat()
                     except OSError:
+                        continue
+                    if _is_icloud_placeholder(st, fname):
                         continue
                     if st.st_size >= min_bytes:
                         seen_paths.add(str(fpath))
@@ -789,8 +827,9 @@ def scan_offload_candidates(min_size_mb: float = 25.0, force_refresh: bool = Fal
             continue
 
     candidates.sort(key=lambda x: x["size_bytes"], reverse=True)
-    _CACHED_CANDIDATES = candidates
-    return candidates
+    _CACHED_CANDIDATES = candidates[:50]
+    _CANDIDATES_TIMESTAMP = time.time()
+    return _CACHED_CANDIDATES
 
 
 def compute_sha256(file_path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
@@ -1405,13 +1444,20 @@ def scan_storage_tree(path_str: Optional[str] = None, limit: int = 40) -> Dict[s
     return explore_directory(path_str=path_str, limit=limit)
 
 
-def list_granular_clean_targets() -> List[Dict[str, Any]]:
+def list_granular_clean_targets(force_refresh: bool = False, time_budget_s: float = 4.0) -> List[Dict[str, Any]]:
+    global _CACHED_GRANULAR_TARGETS, _GRANULAR_TIMESTAMP
+    now = time.time()
+    if not force_refresh and _CACHED_GRANULAR_TARGETS and (now - _GRANULAR_TIMESTAMP < 30.0):
+        return _CACHED_GRANULAR_TARGETS
+    t0 = time.monotonic()
     home = Path.home()
     targets: List[Dict[str, Any]] = []
     for sub in discover_project_build_caches():
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         if sub.is_symlink() or not sub.is_dir():
             continue
-        sz = dir_size_bytes(sub)
+        sz = dir_size_bytes(sub, max_entries=5000, du_timeout=1.0)
         if sz <= 0:
             continue
         kind = "Rust target/" if sub.name == "target" else "Node node_modules/"
@@ -1428,12 +1474,16 @@ def list_granular_clean_targets() -> List[Dict[str, Any]]:
         (home / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport", "Xcode iOS DeviceSupport"),
     ]
     for base, kind_label in xcode_dirs:
+        if (time.monotonic() - t0) > time_budget_s:
+            break
         if not base.exists() or not base.is_dir():
             continue
         for child in base.iterdir():
+            if (time.monotonic() - t0) > time_budget_s:
+                break
             if child.is_symlink() or not child.is_dir():
                 continue
-            sz = dir_size_bytes(child, max_entries=10000)
+            sz = dir_size_bytes(child, max_entries=5000, du_timeout=1.0)
             if sz <= 0:
                 continue
             targets.append({
@@ -1445,6 +1495,8 @@ def list_granular_clean_targets() -> List[Dict[str, Any]]:
                 "modified": datetime.datetime.fromtimestamp(child.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
             })
     targets.sort(key=lambda x: x["size_bytes"], reverse=True)
+    _CACHED_GRANULAR_TARGETS = targets
+    _GRANULAR_TIMESTAMP = time.time()
     return targets
 
 
@@ -1509,8 +1561,22 @@ def clean_granular_target(target_path_str: str) -> Dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, max_files: int = 3000) -> Dict[str, Any]:
-    """Read-only 2-phase exact SHA-256 duplicate finder (hardlink-aware: ignores shared inodes)."""
+def _quick_head_tail_sig(path: Path, size: int) -> bytes:
+    """Fast 128 KB head+tail fingerprint to avoid full multi-GB hashing when size collisions don't match."""
+    chunk = 65536
+    with open(path, "rb") as fh:
+        head = fh.read(chunk)
+        if size <= chunk:
+            return head
+        fh.seek(max(0, size - chunk))
+        tail = fh.read(chunk)
+        return head + b"|" + tail
+
+
+def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, max_files: int = 3000, time_budget_s: float = 4.5) -> Dict[str, Any]:
+    """Read-only 2-phase exact SHA-256 duplicate finder (hardlink-aware & time-budgeted)."""
+    t0 = time.monotonic()
+    overall_deadline = t0 + time_budget_s
     home = Path.home().resolve()
     roots = [Path(root_str).expanduser().resolve()] if root_str else [
         home / "Downloads", home / "Desktop", home / "Documents", home / "Movies", home / "Pictures"
@@ -1521,13 +1587,30 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
     seen_inodes = set()
     scanned = 0
     hardlinks_skipped = 0
+    skipped_roots: List[str] = []
+    truncated = False
+    per_root_budget = max(0.5, (time_budget_s * 0.55) / max(1, len(roots)))
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
+        root_deadline = time.monotonic() + per_root_budget
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in {"node_modules", "target", ".git", "CloudSpaceGuard_Vault"}]
+            if time.monotonic() > root_deadline or scanned >= max_files:
+                truncated = True
+                if time.monotonic() > root_deadline:
+                    skipped_roots.append(str(root))
+                dirnames.clear()
+                break
+            dirnames[:] = [d for d in dirnames if not _should_skip_dirname(d)]
+            rel_depth = len(Path(dirpath).relative_to(root).parts)
+            if rel_depth >= 5:
+                dirnames.clear()
             for fname in filenames:
-                if fname.endswith(".cloudstub"):
+                if time.monotonic() > root_deadline:
+                    truncated = True
+                    skipped_roots.append(str(root))
+                    break
+                if fname.endswith((".cloudstub", ".icloud")):
                     continue
                 fp = Path(dirpath) / fname
                 if fp.is_symlink():
@@ -1535,6 +1618,8 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
                 try:
                     st = fp.stat()
                 except OSError:
+                    continue
+                if _is_icloud_placeholder(st, fname):
                     continue
                 if st.st_size >= min_bytes:
                     inode_key = (st.st_dev, st.st_ino)
@@ -1545,8 +1630,9 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
                     by_size.setdefault(st.st_size, []).append(fp)
                     scanned += 1
                     if scanned >= max_files:
+                        truncated = True
                         break
-            if scanned >= max_files:
+            if scanned >= max_files or time.monotonic() > root_deadline:
                 break
 
     potential = [(sz, paths) for sz, paths in by_size.items() if len(paths) >= 2]
@@ -1554,9 +1640,25 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
     groups: List[Dict[str, Any]] = []
     total_wasted = 0
     for idx, (sz, paths) in enumerate(potential, 1):
+        if time.monotonic() > overall_deadline:
+            truncated = True
+            break
         _update_job(job_id, items_done=idx, detail=paths[0].name)
+        if sz > 10 * 1024 * 1024:
+            sig_groups: Dict[bytes, List[Path]] = {}
+            for p in paths:
+                try:
+                    sig_groups.setdefault(_quick_head_tail_sig(p, sz), []).append(p)
+                except OSError:
+                    continue
+            candidate_paths = [p for grp in sig_groups.values() if len(grp) >= 2 for p in grp]
+        else:
+            candidate_paths = paths
         by_hash: Dict[str, List[Path]] = {}
-        for p in paths:
+        for p in candidate_paths:
+            if time.monotonic() > overall_deadline:
+                truncated = True
+                break
             try:
                 digest = compute_sha256(p)
                 by_hash.setdefault(digest, []).append(p)
@@ -1589,6 +1691,9 @@ def find_duplicate_files(root_str: Optional[str] = None, min_mb: float = 1.0, ma
         "hardlinks_excluded": hardlinks_skipped,
         "duplicate_groups": groups[:50],
         "total_wasted_bytes": total_wasted,
+        "scan_truncated": truncated,
+        "skipped_roots": sorted(set(skipped_roots)),
+        "elapsed_s": round(time.monotonic() - t0, 2),
     }
 
 
@@ -1598,6 +1703,54 @@ def scan_exact_duplicates(root_str: Optional[str] = None, min_kb: int = 512) -> 
 
 
 # ── Intelligent Trash Commander ──
+_PROTECTED_PATH_COMPONENTS = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "Keychains"})
+_PROTECTED_HOME_TOP_LEVEL = frozenset({".config", ".local", ".cloud-space-guard"})
+_PROTECTED_HOME_FILES = frozenset({".netrc", ".git-credentials", ".pypirc"})
+
+
+def _protected_path_reason(path: Path) -> Optional[str]:
+    """Explain why a user-initiated delete, trash or restore must refuse ``path``.
+
+    Credential stores and application configuration are refused wherever they
+    appear under the home directory, so a confirmed action can never remove keys
+    or secrets. Pass a path that will be resolved here, so a symlinked alias is
+    judged by its real location. Returns None when the path is allowed.
+    """
+    home = Path.home().resolve()
+    try:
+        rel = path.resolve().relative_to(home)
+    except ValueError:
+        return f"outside the authorized user roots: {path}"
+    parts = rel.parts
+    if not parts:
+        return "the home directory itself is protected"
+    if parts[0] in _PROTECTED_HOME_TOP_LEVEL:
+        return f"'{parts[0]}' holds application configuration and credentials"
+    if len(parts) == 1 and parts[0] in _PROTECTED_HOME_FILES:
+        return f"'{parts[0]}' holds credentials"
+    if any(part in _PROTECTED_PATH_COMPONENTS for part in parts):
+        return "it is inside a credential store"
+    return None
+
+
+def _move_no_replace(source: Path, destination: Path) -> None:
+    """Move ``source`` to ``destination`` without ever replacing an existing path.
+
+    Same-filesystem moves use the no-replace rename; a cross-device move is
+    refused if the destination appears before the copy starts. Failure leaves
+    the source in place.
+    """
+    try:
+        _rename_directory_no_replace(source, destination)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "destination exists", str(destination))
+    shutil.move(str(source), str(destination))
+
+
 def _get_trash_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / ".Trash"
@@ -1620,6 +1773,12 @@ def _save_trash_manifest(data: Dict[str, Dict[str, Any]]) -> None:
         _atomic_write_text(TRASH_MANIFEST_FILE, json.dumps(data, indent=2), mode=0o600)
 
 
+def _allocated_file_bytes(st: os.stat_result) -> Optional[int]:
+    """Allocation is unknown when the platform exposes no POSIX block count."""
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else None
+
+
 def list_trash_items() -> Dict[str, Any]:
     trash_dir = _get_trash_dir()
     if not trash_dir.exists():
@@ -1633,8 +1792,15 @@ def list_trash_items() -> Dict[str, Any]:
                 continue
             is_dir = child.is_dir() and not child.is_symlink()
             try:
-                sz = dir_size_bytes(child, max_entries=5000) if is_dir else (child.stat().st_blocks * 512 if not child.is_symlink() else 0)
-                mtime = datetime.datetime.fromtimestamp(child.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                st = child.lstat()
+                if is_dir:
+                    sz = dir_size_bytes(child, max_entries=5000)
+                elif child.is_symlink():
+                    sz = 0
+                else:
+                    allocated = _allocated_file_bytes(st)
+                    sz = st.st_size if allocated is None else allocated
+                mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
             except OSError:
                 sz = 0
                 mtime = ""
@@ -1654,7 +1820,7 @@ def list_trash_items() -> Dict[str, Any]:
             "trash_dir": str(trash_dir),
             "total_bytes": total_bytes,
             "items": items,
-            "note": "Items in Trash still occupy disk space until permanently emptied.",
+            "note": "Sizes may be logical estimates where allocation is unavailable.",
         }
     except PermissionError:
         return {"ok": False, "error": f"Permission denied reading Trash ({trash_dir}). Grant Full Disk Access if on macOS."}
@@ -1677,8 +1843,14 @@ def move_to_trash(target_path_str: str, confirm_trash: bool = False) -> Dict[str
         return {"ok": False, "error": f"Refused protected directory: {src}"}
     if not (src.is_relative_to(home) or src.is_relative_to(STATE_DIR.resolve().parent)):
         return {"ok": False, "error": f"Refused path outside authorized user/workspace roots: {src}"}
+    reason = _protected_path_reason(src)
+    if reason:
+        return {"ok": False, "error": f"Refused to trash {src}: {reason}."}
 
     trash_dir = _get_trash_dir()
+    trash_root = trash_dir.resolve()
+    if src == trash_root or src.is_relative_to(trash_root):
+        return {"ok": False, "error": "Refused: the Trash folder cannot be trashed again."}
     trash_dir.mkdir(parents=True, exist_ok=True)
     dest_name = src.name
     dest = trash_dir / dest_name
@@ -1687,7 +1859,7 @@ def move_to_trash(target_path_str: str, confirm_trash: bool = False) -> Dict[str
         dest = trash_dir / dest_name
     tel_before = get_disk_telemetry()
     sz = dir_size_bytes(src) if src.is_dir() else src.stat().st_size
-    shutil.move(str(src), str(dest))
+    _move_no_replace(src, dest)
     manifest = _load_trash_manifest()
     manifest[dest_name] = {
         "original_path": str(src),
@@ -1729,10 +1901,16 @@ def restore_from_trash(trash_name: str) -> Dict[str, Any]:
     if not rec or not rec.get("original_path"):
         return {"ok": False, "error": "Original destination unknown for this Trash item; restore manually."}
     dest = Path(rec["original_path"]).expanduser()
+    reason = _protected_path_reason(dest)
+    if reason:
+        return {"ok": False, "error": f"Refused to restore to {dest}: {reason}."}
     if os.path.lexists(dest):
         return {"ok": False, "error": f"Restore destination already exists: {dest}"}
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), str(dest))
+    try:
+        _move_no_replace(src, dest)
+    except FileExistsError:
+        return {"ok": False, "error": f"Restore destination already exists: {dest}"}
     manifest.pop(trash_name, None)
     _save_trash_manifest(manifest)
     return {"ok": True, "restored_path": str(dest), "trash_name": trash_name}
@@ -1757,8 +1935,9 @@ def empty_trash_items(item_names: List[str], confirm_permanent: bool = False) ->
         if not target.exists() or target.is_symlink():
             errors.append(f"Not found or symlink: {name}")
             continue
-        sz = dir_size_bytes(target) if target.is_dir() else (target.stat().st_blocks * 512)
         try:
+            # Never report logical bytes as reclaimed allocation on platforms without st_blocks.
+            sz = dir_size_bytes(target) if target.is_dir() else (_allocated_file_bytes(target.stat()) or 0)
             if target.is_dir():
                 shutil.rmtree(target)
             else:
@@ -1923,11 +2102,12 @@ def evict_cloud_download(target_path_str: str) -> Dict[str, Any]:
 
 
 def build_smart_cleanup_plan(target_free_gb: Optional[float] = None) -> Dict[str, Any]:
+    t0 = time.monotonic()
     telemetry = get_disk_telemetry(target_free_gb)
     deficit_bytes = max(0, int((telemetry.get("deficit_gb") or 0) * (1024 ** 3)))
     safe_caches = [c for c in scan_system_caches() if c.get("safe_level") == "safe" and c.get("size_bytes", 0) > 0]
-    sub_targets = [t for t in list_granular_clean_targets() if t.get("size_bytes", 0) > 0]
-    dup_scan = find_duplicate_files(min_mb=5.0)
+    sub_targets = [t for t in list_granular_clean_targets(time_budget_s=2.5) if t.get("size_bytes", 0) > 0]
+    dup_scan = find_duplicate_files(min_mb=5.0, time_budget_s=3.0)
     dup_extras: List[Dict[str, Any]] = []
     for grp in dup_scan.get("duplicate_groups", []):
         for f in (grp.get("files") or [])[1:]:
@@ -1948,6 +2128,9 @@ def build_smart_cleanup_plan(target_free_gb: Optional[float] = None) -> Dict[str
         "sub_targets_bytes": sub_bytes,
         "duplicate_extras": dup_extras,
         "duplicate_extras_bytes": dup_bytes,
+        "scan_truncated": bool(dup_scan.get("scan_truncated")),
+        "skipped_roots": dup_scan.get("skipped_roots", []),
+        "elapsed_s": round(time.monotonic() - t0, 2),
     }
 
 
@@ -1970,6 +2153,9 @@ def delete_local_path(target_path_str: str, confirm_delete: bool = False) -> Dic
         return {"ok": False, "error": f"Refused: '{req_path}' is outside authorized user/workspace roots."}
     if req_path.is_relative_to(STATE_DIR.resolve()):
         return {"ok": False, "error": f"Refused: cannot delete CloudSpaceGuard ledger/state files ({req_path})."}
+    reason = _protected_path_reason(req_path)
+    if reason:
+        return {"ok": False, "error": f"Refused to delete {req_path}: {reason}."}
 
     telemetry_before = get_disk_telemetry()
     is_dir = req_path.is_dir()
@@ -2055,7 +2241,7 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         if require_csrf_if_browser and (self.headers.get("Origin") or self.headers.get("Referer")):
             tok = self.headers.get("X-CSG-CSRF-Token")
-            if tok is not None and not hmac.compare_digest(tok, _CSRF_TOKEN):
+            if tok is None or not tok.isascii() or not hmac.compare_digest(tok, _CSRF_TOKEN):
                 self._send_json({"ok": False, "error": "Invalid session CSRF token"}, status=403)
                 return False
         return True

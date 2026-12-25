@@ -46,6 +46,7 @@ jobs:
             tests.test_file_restore_race \
             tests.test_seraph_takeover \
             tests.test_lane_20261204_safety \
+            tests.test_lane_20261224_harden \
             tests.test_browser_token_required
       - name: Verify non-destructive CLI smoke
         run: |
@@ -77,4 +78,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verify exclusive directory restore
-        run: python -m unittest -v tests.test_directory_restore_race tests.test_file_restore_race tests.test_lane_20261204_safety
+        run: python -m unittest -v tests.test_directory_restore_race tests.test_file_restore_race tests.test_lane_20261204_safety tests.test_lane_20261224_harden
