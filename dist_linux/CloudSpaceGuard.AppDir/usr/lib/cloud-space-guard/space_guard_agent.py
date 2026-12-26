@@ -1706,6 +1706,28 @@ def scan_exact_duplicates(root_str: Optional[str] = None, min_kb: int = 512) -> 
 _PROTECTED_PATH_COMPONENTS = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "Keychains"})
 _PROTECTED_HOME_TOP_LEVEL = frozenset({".config", ".local", ".cloud-space-guard"})
 _PROTECTED_HOME_FILES = frozenset({".netrc", ".git-credentials", ".pypirc"})
+# Path prefixes under the home directory (lower-cased), matched case-insensitively
+# so Windows and macOS spellings are covered too. A target that is an ancestor of
+# one of these prefixes is refused as well, so a parent folder cannot be removed
+# wholesale.
+_PROTECTED_HOME_PREFIXES = (
+    ("appdata", "roaming", "microsoft", "credentials"),
+    ("appdata", "roaming", "microsoft", "protect"),
+    ("appdata", "roaming", "microsoft", "vault"),
+    ("appdata", "local", "microsoft", "credentials"),
+    ("appdata", "local", "microsoft", "vault"),
+    ("appdata", "local", "google", "chrome", "user data"),
+    ("appdata", "local", "microsoft", "edge", "user data"),
+    ("appdata", "roaming", "mozilla", "firefox", "profiles"),
+    ("appdata", "roaming", "1password"),
+    ("appdata", "roaming", "bitwarden"),
+    ("library", "application support", "google", "chrome"),
+    ("library", "application support", "microsoft edge"),
+    ("library", "application support", "firefox", "profiles"),
+    ("library", "application support", "1password"),
+    (".mozilla",),
+)
+_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 
 
 def _protected_path_reason(path: Path) -> Optional[str]:
@@ -1728,8 +1750,17 @@ def _protected_path_reason(path: Path) -> Optional[str]:
         return f"'{parts[0]}' holds application configuration and credentials"
     if len(parts) == 1 and parts[0] in _PROTECTED_HOME_FILES:
         return f"'{parts[0]}' holds credentials"
-    if any(part in _PROTECTED_PATH_COMPONENTS for part in parts):
+    lowered = tuple(part.lower() for part in parts)
+    if any(part.lower() in {c.lower() for c in _PROTECTED_PATH_COMPONENTS} for part in parts):
         return "it is inside a credential store"
+    for prefix in _PROTECTED_HOME_PREFIXES:
+        if lowered[: len(prefix)] == prefix:
+            return "it is inside a browser profile or password-manager store"
+        if len(lowered) < len(prefix) and prefix[: len(lowered)] == lowered:
+            return "it contains a browser profile or password-manager store"
+    name = lowered[-1]
+    if (name == ".env" or name.startswith(".env.")) and not name.endswith(_ENV_TEMPLATE_SUFFIXES):
+        return "it is an environment file that can hold secrets"
     return None
 
 
