@@ -6,7 +6,7 @@ import hmac
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from flask import Flask, jsonify, request, send_from_directory
 import platform_exclusive
@@ -22,17 +22,14 @@ def _load_agent(bundle_root: Path):
     return None
 
 
-def _require_json_object() -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[Any, int]]]:
-    if not request.data:
-        return {}, None
-    if not request.is_json:
+def _require_json_object(agent) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[Any, int]]]:
+    raw_body = request.get_data(cache=True, parse_form_data=False)
+    if raw_body and not request.is_json:
         return None, (jsonify({"ok": False, "error": "POST requests require application/json"}), 415)
     try:
-        data = request.get_json(force=False, silent=False)
-    except Exception:
-        return None, (jsonify({"ok": False, "error": "Malformed JSON request body"}), 400)
-    if not isinstance(data, dict):
-        return None, (jsonify({"ok": False, "error": "JSON request body must be an object"}), 400)
+        data = agent.decode_operation_request(request.path, raw_body)
+    except ValueError as exc:
+        return None, (jsonify({"ok": False, "error": str(exc)}), 400)
     return data, None
 
 
@@ -207,7 +204,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_target():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         cfg = agent.load_config()
@@ -219,16 +216,16 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_config():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         cfg = agent.load_config()
         if "target_free_gb" in data:
             cfg["target_free_gb"] = max(1.0, float(data["target_free_gb"]))
         if "leave_cloudstub" in data:
-            cfg["leave_cloudstub"] = bool(data["leave_cloudstub"])
+            cfg["leave_cloudstub"] = data["leave_cloudstub"]
         if "verify_sha256" in data:
-            cfg["verify_sha256"] = bool(data["verify_sha256"])
+            cfg["verify_sha256"] = data["verify_sha256"]
         agent.save_config(cfg)
         return jsonify({"ok": True, "config": cfg, "telemetry": agent.get_disk_telemetry()})
 
@@ -237,7 +234,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_add_prov():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         name = str(data.get("name") or "").strip()
@@ -263,14 +260,14 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_offload():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.verify_and_offload_file(
             file_path_str=str(data.get("file_path") or data.get("path") or ""),
             provider_id=str(data.get("provider_id") or data.get("provider") or "gdrive"),
-            leave_stub=bool(data.get("leave_stub", True)),
-            dry_run=bool(data.get("dry_run", False)),
+            leave_stub=data.get("leave_stub", True),
+            dry_run=data.get("dry_run", False),
         )
         res["telemetry"] = agent.get_disk_telemetry()
         return jsonify(res), (200 if res.get("ok") else 400)
@@ -279,7 +276,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_restore():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.restore_from_stub(str(data.get("stub_path") or ""))
@@ -290,7 +287,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_clean():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.clean_safe_cache(str(data.get("cache_id") or ""))
@@ -301,7 +298,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_clean_proj():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.clean_granular_target(str(data.get("path") or ""))
@@ -312,14 +309,14 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_rclone_verify():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.run_rclone_verify(
             source_path_str=str(data.get("source_path") or ""),
             remote_target=str(data.get("remote_target") or ""),
-            dry_run=bool(data.get("dry_run", True)),
-            delete_source_after_remote_verify=bool(data.get("delete_source_after_remote_verify", False)),
+            dry_run=data.get("dry_run", True),
+            delete_source_after_remote_verify=data.get("delete_source_after_remote_verify", False),
         )
         res["telemetry"] = agent.get_disk_telemetry()
         return jsonify(res), (200 if res.get("ok") else 400)
@@ -328,10 +325,10 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_delete_local():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
-        res = agent.delete_local_path(str(data.get("path") or ""), confirm_delete=bool(data.get("confirm_delete", False)))
+        res = agent.delete_local_path(str(data.get("path") or ""), confirm_delete=data.get("confirm_delete", False))
         res["telemetry"] = agent.get_disk_telemetry()
         return jsonify(res), (200 if res.get("ok") else 400)
 
@@ -339,7 +336,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_evict_cloud():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.evict_cloud_download(str(data.get("path") or ""))
@@ -350,10 +347,10 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_trash_move():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
-        res = agent.move_to_trash(str(data.get("path") or ""), confirm_trash=bool(data.get("confirm_trash", False)))
+        res = agent.move_to_trash(str(data.get("path") or ""), confirm_trash=data.get("confirm_trash", False))
         res["telemetry"] = agent.get_disk_telemetry()
         return jsonify(res), (200 if res.get("ok") else 400)
 
@@ -361,7 +358,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_trash_restore():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.restore_from_trash(str(data.get("trash_name") or ""))
@@ -372,13 +369,13 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_trash_empty():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         names = data.get("item_names")
         if not isinstance(names, list):
             return jsonify({"ok": False, "error": "item_names must be a list"}), 400
-        res = agent.empty_trash_items([str(n) for n in names], confirm_permanent=bool(data.get("confirm_permanent", False)))
+        res = agent.empty_trash_items([str(n) for n in names], confirm_permanent=data.get("confirm_permanent", False))
         res["telemetry"] = agent.get_disk_telemetry()
         return jsonify(res), (200 if res.get("ok") else 400)
 
@@ -386,7 +383,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_reveal():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.reveal_local_path(str(data.get("path") or ""))
@@ -403,7 +400,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
     def api_storage_tree():
         if agent is None:
             return jsonify({"ok": False, "error": "space_guard_agent backend unavailable"}), 503
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.scan_storage_tree(data.get("path") or None)
@@ -416,7 +413,7 @@ def create_app(bundle_root: Path, meta: dict) -> Flask:
         if request.method == "GET":
             res = agent.find_duplicate_files(request.args.get("root") or None, min_mb=float(request.args.get("min_mb", "1")))
             return jsonify(res), (200 if res.get("ok") else 400)
-        data, err = _require_json_object()
+        data, err = _require_json_object(agent)
         if err:
             return err
         res = agent.scan_exact_duplicates(root_str=data.get("path") or None, min_kb=int(data.get("min_kb", 512)))
