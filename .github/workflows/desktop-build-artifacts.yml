@@ -3,6 +3,8 @@ name: Desktop Build Artifacts (macOS and Windows)
 # Manual, artifact-only builds. Nothing is published: no release, tag or upload
 # to GitHub Releases. Results are downloadable from the workflow run.
 on:
+  push:
+    branches: [fix/cloudspaceguard-build-artifacts-20261226]
   workflow_dispatch:
 
 permissions:
