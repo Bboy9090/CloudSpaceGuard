@@ -23,6 +23,11 @@ class OperationBooleanContract(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        # Keep the real authorization guard active while mapping HOME to
+        # the test-owned directory, including runners with TMPDIR outside HOME.
+        fake_home = patch.object(Path, "home", return_value=self.root)
+        fake_home.start()
+        self.addCleanup(fake_home.stop)
         self.trash = self.root / "Trash"
         self.trash.mkdir()
         self.vault = self.root / "Vault"
