@@ -47,7 +47,9 @@ jobs:
             tests.test_seraph_takeover \
             tests.test_lane_20261204_safety \
             tests.test_lane_20261224_harden \
-            tests.test_browser_token_required
+            tests.test_browser_token_required \
+            tests.test_operation_boolean_contract \
+            tests.test_linux_package_parity
       - name: Verify non-destructive CLI smoke
         run: |
           python space_guard_agent.py status --target-gb 1 > /tmp/csg-status.json

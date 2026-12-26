@@ -2204,6 +2204,63 @@ def delete_local_path(target_path_str: str, confirm_delete: bool = False) -> Dic
         return {"ok": False, "error": str(exc), "telemetry_before": telemetry_before, "telemetry_after": get_disk_telemetry()}
 
 
+# JSON booleans are a wire-level contract, not Python truthiness. In
+# particular, "false" must never authorize deletion, nor null disable dry-run.
+_OPERATION_BOOLEAN_FIELDS = {
+    "/api/config": ("leave_cloudstub", "verify_sha256"),
+    "/api/offload": ("leave_stub", "dry_run"),
+    "/api/rclone-verify": ("dry_run", "delete_source_after_remote_verify"),
+    "/api/delete-local-path": ("confirm_delete",),
+    "/api/trash-move": ("confirm_trash",),
+    "/api/trash-empty": ("confirm_permanent",),
+}
+
+
+def validate_operation_booleans(path: str, data: Dict[str, Any]) -> None:
+    """Reject non-boolean values before either HTTP adapter starts an operation."""
+    for field in _OPERATION_BOOLEAN_FIELDS.get(path, ()):
+        if field in data and type(data[field]) is not bool:
+            raise ValueError(f"{field} must be a JSON boolean (true or false).")
+
+
+class _DuplicateJSONKey(ValueError):
+    """An object contains an ambiguous repeated member name."""
+
+
+def _unique_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise _DuplicateJSONKey()
+        data[key] = value
+    return data
+
+
+def _reject_json_constant(value):
+    # Python's decoder otherwise accepts NaN and +/-Infinity, which are
+    # not JSON values and may be interpreted differently by other clients.
+    raise ValueError("Invalid JSON constant")
+
+
+def decode_operation_request(path: str, body: bytes) -> Dict[str, Any]:
+    """Interpret a mutation request once, identically in both HTTP adapters."""
+    try:
+        data = json.loads(
+            body.decode("utf-8") if body else "{}",
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except _DuplicateJSONKey as exc:
+        # Avoid echoing untrusted JSON keys or bodies in the response.
+        raise ValueError("Duplicate JSON object key in request body") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Malformed JSON request body") from exc
+    if not isinstance(data, dict):
+        raise ValueError("JSON request body must be an object")
+    validate_operation_booleans(path, data)
+    return data
+
+
 class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -2420,14 +2477,11 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "POST requests require application/json"}, status=415)
                 return
 
-        raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        raw_body = self.rfile.read(length) if length > 0 else b""
         try:
-            data = json.loads(raw_body)
-        except Exception:
-            self._send_json({"ok": False, "error": "Malformed JSON request body"}, status=400)
-            return
-        if not isinstance(data, dict):
-            self._send_json({"ok": False, "error": "JSON request body must be an object"}, status=400)
+            data = decode_operation_request(parsed.path, raw_body)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
         if parsed.path == "/api/target":
@@ -2458,8 +2512,8 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             res = verify_and_offload_file(
                 file_path_str=data.get("file_path", ""),
                 provider_id=data.get("provider_id", "gdrive"),
-                leave_stub=bool(data.get("leave_stub", True)),
-                dry_run=bool(data.get("dry_run", False)),
+                leave_stub=data.get("leave_stub", True),
+                dry_run=data.get("dry_run", False),
             )
             res["telemetry"] = get_disk_telemetry()
             self._send_json(res, status=200 if res.get("ok") else 400)
@@ -2492,8 +2546,8 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             res = run_rclone_verify(
                 source_path_str=data.get("source_path", ""),
                 remote_target=data.get("remote_target", ""),
-                dry_run=bool(data.get("dry_run", True)),
-                delete_source_after_remote_verify=bool(data.get("delete_source_after_remote_verify", False)),
+                dry_run=data.get("dry_run", True),
+                delete_source_after_remote_verify=data.get("delete_source_after_remote_verify", False),
             )
             res["telemetry"] = get_disk_telemetry()
             self._send_json(res, status=200 if res.get("ok") else 400)
@@ -2502,7 +2556,7 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/delete-local-path":
             res = delete_local_path(
                 target_path_str=data.get("path", ""),
-                confirm_delete=bool(data.get("confirm_delete", False)),
+                confirm_delete=data.get("confirm_delete", False),
             )
             res["telemetry"] = get_disk_telemetry()
             self._send_json(res, status=200 if res.get("ok") else 400)
@@ -2515,7 +2569,7 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/trash-move":
-            res = move_to_trash(data.get("path", ""), confirm_trash=bool(data.get("confirm_trash", False)))
+            res = move_to_trash(data.get("path", ""), confirm_trash=data.get("confirm_trash", False))
             res["telemetry"] = get_disk_telemetry()
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
@@ -2531,7 +2585,7 @@ class SpaceGuardRequestHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(names, list):
                 self._send_json({"ok": False, "error": "item_names must be a list"}, status=400)
                 return
-            res = empty_trash_items([str(n) for n in names], confirm_permanent=bool(data.get("confirm_permanent", False)))
+            res = empty_trash_items([str(n) for n in names], confirm_permanent=data.get("confirm_permanent", False))
             res["telemetry"] = get_disk_telemetry()
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
