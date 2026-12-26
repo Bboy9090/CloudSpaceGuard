@@ -58,3 +58,32 @@
 - Behaviour on real user data (none touched; all tests use temporary fake homes).
 - Windows and macOS trash locations, since the tests fake the home directory.
 - Any release, signing, store or deployment step (none performed).
+
+---
+
+## Windows and macOS credential-store wave — 2026-12-26
+
+**Source base:** `main` 0d2c645 (PR #15). **Branch:** `fix/cloudspaceguard-lane-20261226-windows-credstores`.
+**Allowed paths:** `space_guard_agent.py`, `tests/test_lane_20261226_windows_credstores.py`, `.github/workflows/ci.yml`, the rebuilt Linux bundle, this file.
+**Rollback:** close the draft PR and delete the branch; `main` is unchanged.
+
+**Change:** `_protected_path_reason()` now also refuses (matched case-insensitively):
+- Windows credential vaults and DPAPI masterkeys (`AppData\Roaming\Microsoft\Credentials`, `...\Protect`, `...\Vault`, and the Local equivalents);
+- browser profile stores for Chrome, Edge and Firefox on Windows and macOS, plus `~/.mozilla`;
+- 1Password and Bitwarden data folders;
+- `.env`, `.env.*` files (secrets), but not `.env.example`, `.env.sample`, `.env.template` or `.env.dist`;
+- any target that is an ancestor of one of these locations (for example deleting `AppData\Roaming` wholesale).
+
+| Feature | Classification | Evidence and limits |
+|---|---|---|
+| Windows and macOS credential-store, browser-profile, password-manager and `.env` refusal | `REAL — AUTOMATED TESTED` | `tests/test_lane_20261226_windows_credstores.py`: 9 tests, all passing; the refusal subtests (39) fail on `main`. Limit: the path list is a fixed list of known locations, not an exhaustive inventory of every app's secrets. |
+| Path matching on Windows and macOS spellings | `REAL — AUTOMATED TESTED` (fake home, Linux host) | Matching is case-insensitive on the fake path. Not exercised on a real Windows or macOS filesystem in this wave. |
+| Deleting a folder that **contains** a protected store (e.g. a project folder with a `.ssh` inside) | `PARTIAL / BLOCKED` | Not covered. Refusal applies to the target path and its ancestors of protected prefixes, not a recursive scan of contents. Scanning large trees on every delete was not added in this wave. |
+
+**Commands and results (Linux host):**
+- Full local suite (Flask 3.1.2 venv): 88 tests OK.
+- `scripts/zies_gate.py`: `[ZIES GATE PASSED]`. `tests/check_dashboard_syntax.cjs`: OK. `scripts/verify_product_identity.py`: source metadata match; installed UI, binary and store **not verified**.
+- Extracted Linux bundle smoke test: `SMOKE_OK`.
+- Linux bundle SHA-256: `10158c3fa069546a5441633d4dbf261a651bff3fc85cbe6401e16b88ef6d453d`.
+
+**Not verified:** CI on macOS and Windows for this branch (pending at time of writing); any live Windows or macOS machine; signing, notarization, store submission.
